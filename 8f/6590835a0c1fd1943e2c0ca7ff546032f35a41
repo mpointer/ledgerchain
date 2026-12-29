@@ -1,0 +1,37 @@
+src/ledgerchain/cli.py
+  s_b289113a3aa767::t_46e83c21e07bde 17,58-89,91-98,101-106,113-115,124-131,133,188-196
+tests/test_s3_moto.py
+  s_b289113a3aa767::t_17a50edab103fb 162-168
+  s_b289113a3aa767::t_bea757a188dae3 133-161,169-174
+SECURITY.md
+  s_b289113a3aa767::t_4ce9a34fdfcf44 24-28
+README.md
+  s_b289113a3aa767::t_4ce9a34fdfcf44 194,203-239
+  s_b289113a3aa767::t_f4d91916a41d30 240
+src/ledgerchain/verify.py
+  s_b289113a3aa767::t_7c3e3e0de8140c 39-44,54-56,72-74,84,102-110,113-114,128-139,158-169,174,183,197,203,220,237,248-251,253-254,265-274,284,292,337-340,342-353
+tests/test_incremental.py
+  s_b289113a3aa767::t_7c3e3e0de8140c 14
+  s_b289113a3aa767::t_e615384978c840 1-13,15-276,285-293
+  s_b289113a3aa767::t_46e83c21e07bde 277-284
+tests/test_adversarial.py
+  s_b289113a3aa767::t_46e83c21e07bde 105-107,117
+CHANGELOG.md
+  s_b289113a3aa767::t_4ce9a34fdfcf44 8-37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8f6590835a0c1fd1943e2c0ca7ff546032f35a41",
+  "prompts": {},
+  "sessions": {
+    "s_b289113a3aa767": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "65c5d539-e515-4358-9c1b-80e9096d5405",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Mike Pointer <mpointer@gmail.com>"
+    }
+  }
+}
