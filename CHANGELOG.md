@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+No schema or API change. Upgrade in place from 0.3.0.
+
 ### Fixed
 
 - `verify_anchors` could check a row against the wrong version of its
