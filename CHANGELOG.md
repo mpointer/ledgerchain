@@ -12,6 +12,9 @@ All notable changes to this project are documented here. The format follows
   hash of the last verified entry. The first run is a full verify, a failed
   run leaves the file as it was, and an unreadable file is an error.
   `--state-file` cannot be combined with `--from-seq` or `--to-seq`.
+  With `--check-anchors` the file also records how far anchors have
+  verified, and a checkpoint with no anchor yet is checked again on each
+  run until it has one.
 - `verify_chain(..., expect_prev_hash=)` pins the entry at `from_seq - 1`
   to a hash held outside the database. The result is invalid if that entry
   was rewritten. Without it, a partial range trusts that row as stored.
@@ -26,8 +29,9 @@ All notable changes to this project are documented here. The format follows
   missing or disagreeing predecessor row now fails. A checkpoint whose
   ledger entry is in the range has its root recomputed even when every
   entry it covers is before the range. A range that passed before can fail
-  now if its checkpoint rows were already inconsistent. Full verifies are
-  unchanged.
+  now if its checkpoint rows were already inconsistent. Two checkpoint rows
+  ending at the same seq just before the range also fail. Full verifies
+  are unchanged.
 
 ### Fixed
 

@@ -225,11 +225,16 @@ cannot be read. Nothing is skipped silently. A resumed run fails if:
 Keep the file where the database's writers cannot reach it. It is the one
 thing a resumed run trusts that the database cannot rewrite.
 
+With `--check-anchors`, the file also records how far anchors have been
+read back and matched (`anchors_through`). A checkpoint that had no anchor
+yet when the watermark passed it is checked again on every run until its
+anchor verifies, so a late or forged anchor is not missed.
+
 A resumed run does not read entries before the watermark again. A payload
 edited or nulled there, with its `entry_hash` left alone, goes unseen until
-a full verify. Anchors of checkpoints behind the watermark are not read
-again either. Run a full `ledgerchain verify --check-anchors` on a slower
-schedule as well.
+a full verify. An anchor that already verified is not read again either, so
+one overwritten afterwards also waits for a full verify. Run a full
+`ledgerchain verify --check-anchors` on a slower schedule as well.
 
 In the library, the same thing is two arguments and two result fields:
 

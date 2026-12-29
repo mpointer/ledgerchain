@@ -336,15 +336,29 @@ def _checkpoint_summaries(
         # Checkpoints tile the ledger: each starts right after the previous
         # one and carries its root. In a partial range the first one listed
         # has its predecessor outside the range, so that row is looked up.
-        if root_valid and cp.from_seq == 1:
+        forked = False
+        if root_valid and prev is None and cp.from_seq > 1:
+            before = (
+                session.execute(
+                    select(LedgerCheckpoint).where(LedgerCheckpoint.to_seq == cp.from_seq - 1)
+                )
+                .scalars()
+                .all()
+            )
+            forked = len(before) > 1
+            prev = before[0] if len(before) == 1 else None
+        if not root_valid:
+            pass
+        elif forked:
+            root_valid = False
+            root_reason = f"more than one checkpoint ends at seq={cp.from_seq - 1}"
+        elif prev is None and cp.from_seq == 1:
+            # Only the first row listed can be the first checkpoint: a second
+            # row starting at seq 1 falls through to the chaining check.
             if cp.prev_checkpoint_root is not None:
                 root_valid = False
                 root_reason = "first checkpoint must have no prev_checkpoint_root"
-        elif root_valid:
-            if prev is None:
-                prev = session.execute(
-                    select(LedgerCheckpoint).where(LedgerCheckpoint.to_seq == cp.from_seq - 1)
-                ).scalar_one_or_none()
+        else:
             if prev is None:
                 root_valid = False
                 root_reason = f"does not chain from a checkpoint ending at seq={cp.from_seq - 1}"

@@ -176,6 +176,39 @@ def test_first_checkpoint_in_a_resumed_run_fails_when_its_predecessor_is_gone(db
     assert "chain" in result.reason
 
 
+def test_second_checkpoint_row_starting_at_seq_one_is_detected(db):
+    """Two rows that both start at seq 1 are a fork, not a first checkpoint."""
+    seed(db, 2)
+    first = build_checkpoint(db).checkpoint
+    fork = LedgerCheckpoint(
+        from_seq=1, to_seq=first.to_seq, merkle_root=first.merkle_root, anchor_status="pending"
+    )
+    db.add(fork)
+    db.commit()
+
+    result = verify_chain(db)
+    assert result.valid is False
+    assert "chain" in result.reason
+
+
+def test_forked_predecessor_outside_the_range_is_detected(db):
+    seed(db, 2)
+    first = build_checkpoint(db).checkpoint
+    mark = verify_chain(db)
+    seed(db, 2)
+    build_checkpoint(db)
+    db.add(
+        LedgerCheckpoint(
+            from_seq=1, to_seq=first.to_seq, merkle_root=first.merkle_root, anchor_status="pending"
+        )
+    )
+    db.commit()
+
+    result = _resume(db, mark)
+    assert result.valid is False
+    assert "more than one" in result.reason
+
+
 # --- CLI --state-file --------------------------------------------------------
 
 
@@ -221,7 +254,7 @@ def test_state_file_first_run_is_full_and_saves_the_watermark(url, tmp_path, cap
     assert code == 0 and body["checked_entries"] == 4
     assert body["state"] == {"resumed_from": None, "saved": True}
     saved = json.loads(state.read_text())
-    assert saved == {"seq": 4, "entry_hash": body["last_hash"]}
+    assert saved == {"seq": 4, "entry_hash": body["last_hash"], "anchors_through": 0}
 
 
 def test_state_file_resumes_and_advances(url, tmp_path, capsys):
@@ -281,6 +314,8 @@ def test_state_file_excludes_an_explicit_range(url, tmp_path):
         '{"seq": 4}',
         '{"seq": "4", "entry_hash": "ab"}',
         '{"seq": 0, "entry_hash": "ab"}',
+        '{"seq": 4, "entry_hash": "ab", "anchors_through": -1}',
+        '{"seq": 4, "entry_hash": "ab", "anchors_through": "3"}',
     ],
 )
 def test_unreadable_state_file_is_an_error_not_a_fresh_start(url, tmp_path, content):

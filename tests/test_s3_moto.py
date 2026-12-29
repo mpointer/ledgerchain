@@ -172,3 +172,85 @@ def test_cli_check_anchors_on_a_resumed_run(tmp_path, s3, monkeypatch, capsys):
     assert body["valid"] is True and body["anchors_valid"] is False
     assert [r["range"] for r in body["anchors"] if "id" in r] == [[1, 3]]
     assert body["state"]["saved"] is False and state.read_text() == mark
+
+
+def test_resumed_runs_recheck_a_checkpoint_until_its_anchor_verifies(
+    tmp_path, s3, monkeypatch, capsys
+):
+    """The watermark passes a checkpoint that is not anchored yet. Its anchor
+    must still be checked on a later run, once there is one."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    state = tmp_path / "verify.json"
+    engine = create_engine(url)
+    create_all(engine)
+    Session = sessionmaker(bind=engine)
+    with Session() as db:
+        seed(db, 2)
+        cp = build_checkpoint(db).checkpoint  # pending: not anchored
+        cp_range, key = [cp.from_seq, cp.to_seq], anchor_key(CONFIG, cp)
+    monkeypatch.setenv("LEDGER_ANCHOR_BUCKET", BUCKET)
+    args = ["verify", "--database-url", url, "--check-anchors", "--state-file", str(state)]
+
+    def run():
+        code = main(args)
+        return code, json.loads(capsys.readouterr().out), json.loads(state.read_text())
+
+    code, body, saved = run()
+    assert code == 0 and body["anchors"][0]["unanchored"] is True
+    assert saved["seq"] == 4 and saved["anchors_through"] == 0  # entries done, anchor owed
+
+    code, body, saved = run()  # nothing new, still owed
+    assert code == 0 and body["checked_entries"] == 0
+    assert [r["range"] for r in body["anchors"]] == [cp_range]
+    assert saved["anchors_through"] == 0
+
+    # Without --check-anchors the debt is carried, not forgotten.
+    assert main(args[:3] + args[4:]) == 0
+    capsys.readouterr()
+    assert json.loads(state.read_text())["anchors_through"] == 0
+
+    forged = tmp_path / "forged.json"  # same point, but the anchor that turns up is wrong
+    forged.write_text(state.read_text())
+    s3.put_object(Bucket=BUCKET, Key=key, Body=b'{"merkle_root": "forged"}')
+    assert main([*args[:-1], str(forged)]) == 1
+    body = json.loads(capsys.readouterr().out)
+    assert body["valid"] is True and body["anchors_valid"] is False
+    assert json.loads(forged.read_text())["anchors_through"] == 0
+    engine.dispose()
+
+
+def test_anchor_progress_advances_once_the_anchor_verifies(tmp_path, s3, monkeypatch, capsys):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    state = tmp_path / "verify.json"
+    engine = create_engine(url)
+    create_all(engine)
+    Session = sessionmaker(bind=engine)
+    with Session() as db:
+        seed(db, 2)
+        build_checkpoint(db)
+    monkeypatch.setenv("LEDGER_ANCHOR_BUCKET", BUCKET)
+    args = ["verify", "--database-url", url, "--check-anchors", "--state-file", str(state)]
+
+    assert main(args) == 0
+    assert json.loads(state.read_text())["anchors_through"] == 0
+
+    with Session() as db:
+        from ledgerchain.models import LedgerCheckpoint
+
+        cp = db.query(LedgerCheckpoint).one()
+        assert anchor_checkpoint(db, cp, config=CONFIG).ok
+        to_seq = cp.to_seq
+    engine.dispose()
+
+    assert main(args) == 0
+    capsys.readouterr()
+    assert json.loads(state.read_text())["anchors_through"] == to_seq
+
+    assert main(args) == 0  # settled: that anchor is not read again
+    assert json.loads(capsys.readouterr().out)["anchors"] == []
