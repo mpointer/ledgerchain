@@ -176,6 +176,49 @@ def test_first_checkpoint_in_a_resumed_run_fails_when_its_predecessor_is_gone(db
     assert "chain" in result.reason
 
 
+def _mark_past_one_checkpoint(db):
+    seed(db, 2)
+    cp = build_checkpoint(db).checkpoint
+    return cp, verify_chain(db)
+
+
+def test_checkpoints_from_rechecks_a_checkpoint_behind_the_range(db):
+    cp, mark = _mark_past_one_checkpoint(db)
+    resume = dict(from_seq=mark.last_seq + 1, expect_prev_hash=mark.last_hash)
+    assert verify_chain(db, **resume).checkpoints == []
+    wide = verify_chain(db, **resume, checkpoints_from=1)
+    assert wide.valid is True and [c["id"] for c in wide.checkpoints] == [cp.id]
+
+    _set(db, LedgerCheckpoint, LedgerCheckpoint.id == cp.id, merkle_root="b" * 64)
+    assert verify_chain(db, **resume).valid is True  # out of scope without it
+    wide = verify_chain(db, **resume, checkpoints_from=1)
+    assert wide.valid is False and wide.checkpoints[0]["root_valid"] is False
+
+
+def test_checkpoints_from_needs_each_row_to_match_its_entry_behind_the_range(db):
+    cp, mark = _mark_past_one_checkpoint(db)
+    resume = dict(from_seq=mark.last_seq + 1, expect_prev_hash=mark.last_hash)
+
+    # A row that still tiles and has a correct root, but is not the row the
+    # chain recorded.
+    db.execute(LedgerCheckpoint.__table__.delete().where(LedgerCheckpoint.id == cp.id))
+    db.add(
+        LedgerCheckpoint(
+            id=cp.id + 100,
+            from_seq=cp.from_seq,
+            to_seq=cp.to_seq,
+            merkle_root=cp.merkle_root,
+            anchor_status="pending",
+        )
+    )
+    db.commit()
+    db.expire_all()
+
+    wide = verify_chain(db, **resume, checkpoints_from=1)
+    assert wide.valid is False
+    assert "checkpoint" in wide.reason
+
+
 def test_second_checkpoint_row_starting_at_seq_one_is_detected(db):
     """Two rows that both start at seq 1 are a fork, not a first checkpoint."""
     seed(db, 2)

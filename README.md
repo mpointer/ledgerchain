@@ -228,7 +228,10 @@ thing a resumed run trusts that the database cannot rewrite.
 With `--check-anchors`, the file also records how far anchors have been
 read back and matched (`anchors_through`). A checkpoint that had no anchor
 yet when the watermark passed it is checked again on every run until its
-anchor verifies, so a late or forged anchor is not missed.
+anchor verifies, and its row is checked against the entries again first.
+A late or forged anchor is not missed. Each such run re-reads the entry
+hashes from the first checkpoint still owed an anchor, so keep anchoring
+healthy: `anchors` in the output shows which ones are `unanchored`.
 
 A resumed run does not read entries before the watermark again. A payload
 edited or nulled there, with its `entry_hash` left alone, goes unseen until

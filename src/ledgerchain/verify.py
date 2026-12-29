@@ -7,6 +7,7 @@ valid" can never drift apart.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -82,6 +83,7 @@ def verify_chain(
     to_seq: int | None = None,
     check_checkpoints: bool = True,
     expect_prev_hash: str | None = None,
+    checkpoints_from: int | None = None,
 ) -> VerifyResult:
     """Recompute every hash in ``[from_seq, to_seq]`` and compare to storage.
 
@@ -108,6 +110,12 @@ def verify_chain(
     re-chained behind the starting point. It does not re-read entries before
     ``from_seq``, so an edit there that leaves ``entry_hash`` alone needs a
     full verify to find.
+
+    ``checkpoints_from`` widens the checkpoint check, and only that, to every
+    checkpoint ending at or after that seq, even behind ``from_seq``: its
+    root is recomputed, it must chain, and its row must agree with its
+    ledger entry. Use it before trusting such a row for anything else, such
+    as comparing it with an anchor that arrived late.
     """
     start_seq = 1 if from_seq is None or from_seq <= 1 else from_seq
     if expect_prev_hash is not None and start_seq == 1:
@@ -261,6 +269,7 @@ def verify_chain(
     )
 
     checkpoints: list[dict[str, Any]] = []
+    checkpoints_start = start_seq
     if check_checkpoints:
         # A checkpoint whose entry was walked is in scope even when every
         # entry it covers lies before the range.
@@ -269,9 +278,10 @@ def verify_chain(
             for e in checkpoint_entries
             if e.payload is not None and isinstance(e.payload.get("from_seq"), int)
         ]
-        checkpoints = _checkpoint_summaries(
-            session, start_seq=min([start_seq, *covered]), to_seq=to_seq
-        )
+        if checkpoints_from is not None:
+            covered.append(max(checkpoints_from, 1))
+        checkpoints_start = min([start_seq, *covered])
+        checkpoints = _checkpoint_summaries(session, start_seq=checkpoints_start, to_seq=to_seq)
 
     checkpoints_valid = all(cp["root_valid"] is not False for cp in checkpoints)
     if head_valid and not checkpoints_valid and reason is None:
@@ -279,7 +289,21 @@ def verify_chain(
         reason = f"checkpoint {bad['id']}: {bad['root_reason']}"
 
     if check_checkpoints and head_valid and checkpoints_valid:
-        mismatch = _checkpoint_entry_mismatch(session, checkpoint_entries)
+        earlier: Sequence[DecisionLedgerEntry] = []
+        if checkpoints_from is not None and checkpoints_start < start_seq:
+            # Checkpoint entries behind the range were not walked. Their
+            # hashes are trusted as everything behind the range is; their
+            # rows must still agree with them.
+            earlier = session.scalars(
+                select(DecisionLedgerEntry)
+                .where(
+                    DecisionLedgerEntry.event_type == CHECKPOINT_EVENT_TYPE,
+                    DecisionLedgerEntry.seq > checkpoints_start,
+                    DecisionLedgerEntry.seq < start_seq,
+                )
+                .order_by(DecisionLedgerEntry.seq.asc())
+            ).all()
+        mismatch = _checkpoint_entry_mismatch(session, [*earlier, *checkpoint_entries])
         if mismatch is not None:
             return result(
                 valid=False,

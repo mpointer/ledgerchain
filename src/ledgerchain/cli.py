@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from .anchor import AnchorConfig, anchor_checkpoint, retry_failed_anchors, verify_anchors
@@ -110,12 +110,12 @@ def _anchors_settled(
     rows: Sequence[LedgerCheckpoint], reports: Sequence[dict[str, Any]], through: int
 ) -> int:
     """How far anchors are verified after a passing check: up to the first
-    checkpoint that has no anchor yet."""
+    checkpoint that has no anchor yet, or the first gap between rows."""
     by_id = {r["id"]: r for r in reports if "id" in r}
-    for cp in rows:
+    for cp in sorted(rows, key=lambda cp: cp.from_seq):
         if cp.to_seq <= through:
             continue
-        if by_id[cp.id].get("unanchored"):
+        if cp.from_seq != through + 1 or by_id[cp.id].get("unanchored"):
             break
         through = cp.to_seq
     return through
@@ -138,6 +138,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
             from_seq=from_seq,
             to_seq=args.to_seq,
             expect_prev_hash=watermark.entry_hash if watermark is not None else None,
+            # A checkpoint whose anchor has not verified yet stays in scope,
+            # however far behind the watermark it is: the row is checked
+            # against the entries again before it is compared with an anchor.
+            checkpoints_from=(
+                anchors_through + 1 if state_file is not None and args.check_anchors else None
+            ),
         )
         body = result.to_dict()
         anchors_ok = True
@@ -145,21 +151,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
             # The listed checkpoints can start before the range: one whose
             # entry is in range is checked even if its entries are not.
             anchors_from = min([result.from_seq, *(s["from_seq"] for s in result.checkpoints)])
-            if state_file is not None:
-                # Also every checkpoint whose anchor has not verified yet,
-                # however far behind the watermark it is.
-                anchors_from = min(anchors_from, anchors_through + 1)
-                rows: Sequence[LedgerCheckpoint | None] = (
-                    session.execute(
-                        select(LedgerCheckpoint)
-                        .where(LedgerCheckpoint.to_seq >= anchors_from)
-                        .order_by(LedgerCheckpoint.from_seq.asc())
-                    )
-                    .scalars()
-                    .all()
-                )
-            else:
-                rows = [session.get(LedgerCheckpoint, s["id"]) for s in result.checkpoints]
+            rows = [session.get(LedgerCheckpoint, s["id"]) for s in result.checkpoints]
             checked = [cp for cp in rows if cp is not None]
             anchors_ok, anchor_reports = verify_anchors(
                 checked,

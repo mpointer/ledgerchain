@@ -18,6 +18,9 @@ All notable changes to this project are documented here. The format follows
 - `verify_chain(..., expect_prev_hash=)` pins the entry at `from_seq - 1`
   to a hash held outside the database. The result is invalid if that entry
   was rewritten. Without it, a partial range trusts that row as stored.
+- `verify_chain(..., checkpoints_from=)` widens the checkpoint check to
+  checkpoints behind `from_seq`. `--state-file --check-anchors` uses it for
+  checkpoints still owed an anchor.
 - `VerifyResult` has `from_seq`, `last_seq` and `last_hash`, also in
   `to_dict()` and the CLI output: the range that was checked, and the
   watermark for the next run.

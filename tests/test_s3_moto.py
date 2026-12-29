@@ -277,3 +277,40 @@ def test_from_seq_check_anchors_covers_a_checkpoint_behind_the_range(
     body = json.loads(capsys.readouterr().out)
     assert body["anchors_valid"] is True
     assert [r["range"] for r in body["anchors"]] == [cp_range]
+
+
+def test_owed_anchor_is_not_settled_for_a_row_that_no_longer_matches_the_entries(
+    tmp_path, s3, monkeypatch, capsys
+):
+    """Behind the watermark, the row is rewritten and an anchor is written
+    to match it. Row and anchor agree; the entries do not."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from ledgerchain.models import LedgerCheckpoint
+
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    state = tmp_path / "verify.json"
+    engine = create_engine(url)
+    create_all(engine, immutable=False)
+    Session = sessionmaker(bind=engine)
+    with Session() as db:
+        seed(db, 2)
+        build_checkpoint(db)  # pending
+    monkeypatch.setenv("LEDGER_ANCHOR_BUCKET", BUCKET)
+    args = ["verify", "--database-url", url, "--check-anchors", "--state-file", str(state)]
+    assert main(args) == 0
+    capsys.readouterr()
+    before = state.read_text()
+
+    with Session() as db:
+        cp = db.query(LedgerCheckpoint).one()
+        cp.merkle_root = "f" * 64
+        db.commit()
+        assert anchor_checkpoint(db, cp, config=CONFIG).ok
+    engine.dispose()
+
+    assert main(args) == 1
+    body = json.loads(capsys.readouterr().out)
+    assert body["valid"] is False and body["anchors_valid"] is True
+    assert state.read_text() == before
