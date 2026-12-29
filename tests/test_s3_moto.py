@@ -254,3 +254,26 @@ def test_anchor_progress_advances_once_the_anchor_verifies(tmp_path, s3, monkeyp
 
     assert main(args) == 0  # settled: that anchor is not read again
     assert json.loads(capsys.readouterr().out)["anchors"] == []
+
+
+def test_from_seq_check_anchors_covers_a_checkpoint_behind_the_range(
+    tmp_path, s3, monkeypatch, capsys
+):
+    """The checkpoint's entry is in the range; the entries it covers are not."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    engine = create_engine(url)
+    create_all(engine)
+    with sessionmaker(bind=engine)() as db:
+        (cp,) = _anchored(db)
+        cp_range, entry_seq = [cp.from_seq, cp.to_seq], cp.to_seq + 1
+    engine.dispose()
+    monkeypatch.setenv("LEDGER_ANCHOR_BUCKET", BUCKET)
+
+    args = ["verify", "--database-url", url, "--check-anchors", "--from-seq", str(entry_seq)]
+    assert main(args) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["anchors_valid"] is True
+    assert [r["range"] for r in body["anchors"]] == [cp_range]
