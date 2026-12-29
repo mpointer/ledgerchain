@@ -102,9 +102,9 @@ def test_deleting_checkpoint_rows_is_detected(db):
     assert verify_chain(db).valid is False
 
 
-def test_checkpoint_row_disagreeing_with_its_entry_is_detected_in_a_partial_range(db):
-    """A partial range cannot see the first checkpoint's predecessor, so the
-    chaining check is blind there; the chain's own checkpoint entry is not."""
+def test_checkpoint_with_a_forged_link_is_detected_in_a_partial_range(db):
+    """The first checkpoint's predecessor lies outside a partial range; it is
+    looked up, so the chaining check is not blind there."""
     seed(db)
     build_checkpoint(db)
     seed(db, 2)
@@ -114,7 +114,7 @@ def test_checkpoint_row_disagreeing_with_its_entry_is_detected_in_a_partial_rang
 
     result = verify_chain(db, from_seq=second.from_seq)
     assert result.valid is False
-    assert "disagrees with its entry" in result.reason
+    assert "does not chain from checkpoint" in result.reason
 
 
 def test_checkpoint_survives_an_append_committed_mid_build(tmp_path, monkeypatch):

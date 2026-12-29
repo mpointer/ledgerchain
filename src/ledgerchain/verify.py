@@ -36,6 +36,12 @@ class VerifyResult:
 
     ``redacted`` lists the seqs whose payload was erased through
     :meth:`ledgerchain.LedgerWriter.redact`. That is not a failure.
+
+    ``from_seq`` is where the walk started. ``last_seq`` and ``last_hash``
+    are the last entry that checked out: on a valid run, the watermark to
+    hand back as ``from_seq=last_seq + 1, expect_prev_hash=last_hash`` next
+    time. An empty ledger has ``last_seq=0`` and no ``last_hash``. Entries
+    before ``from_seq`` were not read.
     """
 
     valid: bool
@@ -45,6 +51,9 @@ class VerifyResult:
     head_valid: bool = True
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
     redacted: list[int] = field(default_factory=list)
+    from_seq: int = 1
+    last_seq: int = 0
+    last_hash: str | None = None
 
     @property
     def checkpoints_valid(self) -> bool:
@@ -60,6 +69,9 @@ class VerifyResult:
             "checkpoints_valid": self.checkpoints_valid,
             "checkpoints": self.checkpoints,
             "redacted": self.redacted,
+            "from_seq": self.from_seq,
+            "last_seq": self.last_seq,
+            "last_hash": self.last_hash,
         }
 
 
@@ -69,6 +81,7 @@ def verify_chain(
     from_seq: int | None = None,
     to_seq: int | None = None,
     check_checkpoints: bool = True,
+    expect_prev_hash: str | None = None,
 ) -> VerifyResult:
     """Recompute every hash in ``[from_seq, to_seq]`` and compare to storage.
 
@@ -86,8 +99,19 @@ def verify_chain(
     matches reports ``root_valid=False`` and makes the whole result invalid.
     Every ``checkpoint`` entry walked must also have a row that agrees with
     it, so deleting or editing checkpoint rows is caught.
+
+    A range that starts after seq 1 trusts the row at ``from_seq - 1`` as it
+    is stored now. Pass ``expect_prev_hash``, the ``last_hash`` of an earlier
+    valid result kept outside the database, to pin that row: if its hash
+    has changed, or the row is gone, the result is invalid. That makes
+    verifying only what is new safe against history that was rewritten and
+    re-chained behind the starting point. It does not re-read entries before
+    ``from_seq``, so an edit there that leaves ``entry_hash`` alone needs a
+    full verify to find.
     """
     start_seq = 1 if from_seq is None or from_seq <= 1 else from_seq
+    if expect_prev_hash is not None and start_seq == 1:
+        raise ValueError("expect_prev_hash needs from_seq > 1: it pins the entry at from_seq - 1")
     expected_prev = GENESIS_PREV_HASH
     # Versions never go backwards: rewriting a v2 row as v1 would drop actor
     # and subject_uri from the hash.
@@ -101,6 +125,18 @@ def verify_chain(
                 checked_entries=0,
                 first_bad_seq=start_seq,
                 reason=f"no entry at seq={start_seq - 1} to anchor the range start",
+                from_seq=start_seq,
+            )
+        if expect_prev_hash is not None and anchor.entry_hash != expect_prev_hash:
+            return VerifyResult(
+                valid=False,
+                checked_entries=0,
+                first_bad_seq=anchor.seq,
+                reason=(
+                    f"entry at seq={anchor.seq} does not have the hash recorded by the "
+                    "earlier verify: history was rewritten"
+                ),
+                from_seq=start_seq,
             )
         expected_prev = anchor.entry_hash
         min_version = anchor.hash_version
@@ -119,13 +155,24 @@ def verify_chain(
     redacted: dict[int, str] = {}  # redacted seq -> its tenant
     # (redacted seq, tenant) -> latest redaction entry naming it from that tenant
     explained: dict[tuple[int, str], int] = {}
+
+    def result(*, valid: bool, **fields: Any) -> VerifyResult:
+        # expected_seq / expected_prev trail the last entry that checked out.
+        return VerifyResult(
+            valid=valid,
+            checked_entries=checked,
+            from_seq=start_seq,
+            last_seq=expected_seq - 1,
+            last_hash=expected_prev if expected_seq > 1 else None,
+            **fields,
+        )
+
     try:
         for entry in entries:
             checked += 1
             if entry.seq != expected_seq:
-                return VerifyResult(
+                return result(
                     valid=False,
-                    checked_entries=checked,
                     first_bad_seq=entry.seq,
                     reason=(
                         f"seq gap: expected {expected_seq}, found {entry.seq} "
@@ -133,9 +180,8 @@ def verify_chain(
                     ),
                 )
             if entry.hash_version not in (1, 2) or entry.hash_version < min_version:
-                return VerifyResult(
+                return result(
                     valid=False,
-                    checked_entries=checked,
                     first_bad_seq=entry.seq,
                     reason=(
                         f"hash_version {entry.hash_version} is unknown or older than {min_version}"
@@ -148,16 +194,14 @@ def verify_chain(
             if entry.payload is None:
                 redacted[entry.seq] = entry.tenant_id
             elif payload_digest(entry.payload, salt) != entry.payload_sha256:
-                return VerifyResult(
+                return result(
                     valid=False,
-                    checked_entries=checked,
                     first_bad_seq=entry.seq,
                     reason="payload_sha256 mismatch: payload was modified",
                 )
             if entry.prev_hash != expected_prev:
-                return VerifyResult(
+                return result(
                     valid=False,
-                    checked_entries=checked,
                     first_bad_seq=entry.seq,
                     reason="prev_hash does not chain from the prior entry",
                 )
@@ -173,9 +217,8 @@ def verify_chain(
                 hash_version=entry.hash_version,
             )
             if recomputed != entry.entry_hash:
-                return VerifyResult(
+                return result(
                     valid=False,
-                    checked_entries=checked,
                     first_bad_seq=entry.seq,
                     reason="entry_hash does not match recomputed hash: row was tampered",
                 )
@@ -191,9 +234,8 @@ def verify_chain(
 
     unexplained = _unexplained_redactions(session, redacted, explained, last_entry)
     if unexplained is not None:
-        return VerifyResult(
+        return result(
             valid=False,
-            checked_entries=checked,
             first_bad_seq=unexplained,
             reason="payload removed without a redaction entry",
             redacted=list(redacted),
@@ -203,11 +245,13 @@ def verify_chain(
     head = session.execute(select(LedgerHead)).scalar_one_or_none()
     reached_current_head = head is not None and (to_seq is None or to_seq >= head.last_seq)
     if reached_current_head and head is not None:
-        if last_entry is not None:
-            head_valid = head.last_hash == last_entry.entry_hash and head.last_seq == last_entry.seq
+        if expected_seq > 1:
+            # The last entry walked, or, when nothing new was found, the
+            # entry the range starts from.
+            head_valid = head.last_hash == expected_prev and head.last_seq == expected_seq - 1
         else:
-            # The range produced zero entries but a head row exists: it
-            # points somewhere this walk never reached.
+            # No entries at all but a head row exists: it points somewhere
+            # this walk never reached.
             head_valid = head.last_seq == 0
 
     reason = (
@@ -218,7 +262,16 @@ def verify_chain(
 
     checkpoints: list[dict[str, Any]] = []
     if check_checkpoints:
-        checkpoints = _checkpoint_summaries(session, start_seq=start_seq, to_seq=to_seq)
+        # A checkpoint whose entry was walked is in scope even when every
+        # entry it covers lies before the range.
+        covered = [
+            e.payload["from_seq"]
+            for e in checkpoint_entries
+            if e.payload is not None and isinstance(e.payload.get("from_seq"), int)
+        ]
+        checkpoints = _checkpoint_summaries(
+            session, start_seq=min([start_seq, *covered]), to_seq=to_seq
+        )
 
     checkpoints_valid = all(cp["root_valid"] is not False for cp in checkpoints)
     if head_valid and not checkpoints_valid and reason is None:
@@ -228,18 +281,16 @@ def verify_chain(
     if check_checkpoints and head_valid and checkpoints_valid:
         mismatch = _checkpoint_entry_mismatch(session, checkpoint_entries)
         if mismatch is not None:
-            return VerifyResult(
+            return result(
                 valid=False,
-                checked_entries=checked,
                 first_bad_seq=mismatch[0],
                 reason=mismatch[1],
                 checkpoints=checkpoints,
                 redacted=list(redacted),
             )
 
-    return VerifyResult(
+    return result(
         valid=head_valid and checkpoints_valid,
-        checked_entries=checked,
         head_valid=head_valid,
         reason=reason,
         checkpoints=checkpoints,
@@ -283,18 +334,23 @@ def _checkpoint_summaries(
             root_valid = True
             root_reason = None
         # Checkpoints tile the ledger: each starts right after the previous
-        # one and carries its root. The first listed one is only checkable
-        # when it starts at seq 1; a partial range does not see its predecessor.
-        if root_valid and (prev is not None or cp.from_seq == 1):
-            want_from = prev.to_seq + 1 if prev is not None else 1
-            want_root = prev.merkle_root if prev is not None else None
-            if cp.from_seq != want_from or cp.prev_checkpoint_root != want_root:
+        # one and carries its root. In a partial range the first one listed
+        # has its predecessor outside the range, so that row is looked up.
+        if root_valid and cp.from_seq == 1:
+            if cp.prev_checkpoint_root is not None:
                 root_valid = False
-                root_reason = (
-                    f"does not chain from checkpoint {prev.id}"
-                    if prev is not None
-                    else "first checkpoint must have no prev_checkpoint_root"
-                )
+                root_reason = "first checkpoint must have no prev_checkpoint_root"
+        elif root_valid:
+            if prev is None:
+                prev = session.execute(
+                    select(LedgerCheckpoint).where(LedgerCheckpoint.to_seq == cp.from_seq - 1)
+                ).scalar_one_or_none()
+            if prev is None:
+                root_valid = False
+                root_reason = f"does not chain from a checkpoint ending at seq={cp.from_seq - 1}"
+            elif cp.from_seq != prev.to_seq + 1 or cp.prev_checkpoint_root != prev.merkle_root:
+                root_valid = False
+                root_reason = f"does not chain from checkpoint {prev.id}"
         prev = cp
         summary = cp.to_dict()
         summary["root_valid"] = root_valid

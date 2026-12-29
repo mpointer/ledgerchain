@@ -191,6 +191,7 @@ touches the network.
 ```
 ledgerchain init-db    --database-url postgresql://...   # tables + triggers
 ledgerchain verify     --database-url ... [--from-seq N --to-seq M] [--check-anchors]
+ledgerchain verify     --database-url ... --state-file PATH [--check-anchors]   # only what is new
 ledgerchain checkpoint --database-url ... [--anchor]
 ledgerchain anchor     --database-url ... [--limit 20]   # retry pending/failed
 ```
@@ -198,6 +199,44 @@ ledgerchain anchor     --database-url ... [--limit 20]   # retry pending/failed
 `verify` prints JSON and exits 1 on any failure, so it drops into cron or
 CI. `--database-url` falls back to `LEDGER_DATABASE_URL`, then
 `DATABASE_URL`. `python -m ledgerchain` works too.
+
+### Verifying only what is new
+
+A full verify reads every entry. For a frequent job, `--state-file` keeps a
+watermark, the seq and hash of the last entry that verified, and the next
+run starts right after it:
+
+```
+$ ledgerchain verify --database-url ... --state-file /var/lib/audit/ledger.json
+{ "valid": true, "checked_entries": 12, "from_seq": 4088, "last_seq": 4099, ... }
+```
+
+The first run, with no file yet, is a full verify. A run that fails leaves
+the file as it was, so the next run fails too, and so does a file that
+cannot be read. Nothing is skipped silently. A resumed run fails if:
+
+- the entry at the watermark no longer has the saved hash: history was
+  rewritten and re-chained behind it;
+- that entry is gone: the ledger was truncated, or restored from an older
+  backup;
+- anything from the watermark to the head fails the usual checks, including
+  a checkpoint whose entry is new even when the entries it covers are not.
+
+Keep the file where the database's writers cannot reach it. It is the one
+thing a resumed run trusts that the database cannot rewrite.
+
+A resumed run does not read entries before the watermark again. A payload
+edited or nulled there, with its `entry_hash` left alone, goes unseen until
+a full verify. Anchors of checkpoints behind the watermark are not read
+again either. Run a full `ledgerchain verify --check-anchors` on a slower
+schedule as well.
+
+In the library, the same thing is two arguments and two result fields:
+
+```python
+first = verify_chain(session)  # store first.last_seq and first.last_hash outside the database
+later = verify_chain(session, from_seq=first.last_seq + 1, expect_prev_hash=first.last_hash)
+```
 
 ## Fitting it into an existing app
 

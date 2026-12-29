@@ -130,3 +130,45 @@ def test_cli_check_anchors_end_to_end(tmp_path, s3, monkeypatch, capsys):
     s3.put_object(Bucket=BUCKET, Key=key, Body=b"{}")
     assert main(["verify", "--database-url", url, "--check-anchors"]) == 1
     assert json.loads(capsys.readouterr().out)["anchors_valid"] is False
+
+
+def test_cli_check_anchors_on_a_resumed_run(tmp_path, s3, monkeypatch, capsys):
+    """A checkpoint anchored after the watermark covers only entries behind
+    it. The resumed run must still find and check its anchor, and a bad
+    anchor must not move the watermark."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    state = tmp_path / "verify.json"
+    engine = create_engine(url)
+    create_all(engine)
+    Session = sessionmaker(bind=engine)
+    with Session() as db:
+        seed(db, 2)
+    monkeypatch.setenv("LEDGER_ANCHOR_BUCKET", BUCKET)
+    args = ["verify", "--database-url", url, "--check-anchors", "--state-file", str(state)]
+
+    assert main(args) == 0
+    capsys.readouterr()
+    mark = state.read_text()
+
+    with Session() as db:
+        cp = build_checkpoint(db).checkpoint
+        assert anchor_checkpoint(db, cp, config=CONFIG).ok
+        key = anchor_key(CONFIG, cp)
+    engine.dispose()
+
+    clean = tmp_path / "clean.json"  # a second watermark at the same point
+    clean.write_text(mark)
+    assert main([*args[:-1], str(clean)]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["anchors_valid"] is True and body["state"]["saved"] is True
+    assert [r["range"] for r in body["anchors"]] == [[1, 3]]
+
+    s3.put_object(Bucket=BUCKET, Key=key, Body=b"{}")  # overwrite the anchor
+    assert main(args) == 1
+    body = json.loads(capsys.readouterr().out)
+    assert body["valid"] is True and body["anchors_valid"] is False
+    assert [r["range"] for r in body["anchors"] if "id" in r] == [[1, 3]]
+    assert body["state"]["saved"] is False and state.read_text() == mark

@@ -14,6 +14,7 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import create_engine
@@ -54,17 +55,64 @@ def cmd_init_db(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_watermark(path: Path) -> tuple[int, str] | None:
+    """The ``(seq, entry_hash)`` a previous ``verify --state-file`` saved.
+
+    ``None`` when the file does not exist yet. A file that exists but cannot
+    be read as a watermark is an error: starting over would quietly forget
+    what the last run pinned.
+    """
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        state = json.loads(text)
+        seq, entry_hash = state["seq"], state["entry_hash"]
+        if type(seq) is not int or seq < 1 or not isinstance(entry_hash, str):
+            raise ValueError("seq must be a positive integer and entry_hash a string")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(
+            f"state file {path} is not a verify watermark ({type(exc).__name__}: {exc}). "
+            "Fix it, or delete it to run a full verify and start again."
+        ) from exc
+    return seq, entry_hash
+
+
+def write_watermark(path: Path, seq: int, entry_hash: str) -> None:
+    """Replace the file in one step, so a crash leaves the old watermark."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"seq": seq, "entry_hash": entry_hash}) + "\n")
+    os.replace(tmp, path)
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
+    state_file: Path | None = args.state_file
+    if state_file is not None and (args.from_seq is not None or args.to_seq is not None):
+        raise SystemExit("--state-file chooses the range itself: drop --from-seq and --to-seq")
+    watermark = read_watermark(state_file) if state_file is not None else None
+    from_seq: int | None = args.from_seq
+    if watermark is not None:
+        from_seq = watermark[0] + 1
+
     engine, session = _session(resolve_database_url(args.database_url))
     try:
-        result = verify_chain(session, from_seq=args.from_seq, to_seq=args.to_seq)
+        result = verify_chain(
+            session,
+            from_seq=from_seq,
+            to_seq=args.to_seq,
+            expect_prev_hash=watermark[1] if watermark is not None else None,
+        )
         body = result.to_dict()
         anchors_ok = True
         if args.check_anchors:
             rows = [session.get(LedgerCheckpoint, s["id"]) for s in result.checkpoints]
             anchors_ok, anchor_reports = verify_anchors(
                 [cp for cp in rows if cp is not None],
-                from_seq=args.from_seq or 1,
+                # The listed checkpoints can start before the range: one whose
+                # entry is in range is checked even if its entries are not.
+                from_seq=min([result.from_seq, *(s["from_seq"] for s in result.checkpoints)]),
                 to_seq=args.to_seq,
                 config=AnchorConfig.from_env(),
             )
@@ -73,8 +121,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     finally:
         session.close()
         engine.dispose()
+    ok = result.valid and anchors_ok
+    if state_file is not None:
+        # Only a run that passed everything it was asked to check moves the
+        # watermark. An empty ledger has nothing to pin yet.
+        saved = ok and result.last_hash is not None
+        if saved and result.last_hash is not None:
+            write_watermark(state_file, result.last_seq, result.last_hash)
+        body["state"] = {"resumed_from": watermark[0] if watermark else None, "saved": saved}
     _emit(body)
-    return 0 if result.valid and anchors_ok else 1
+    return 0 if ok else 1
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
@@ -129,6 +185,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_db(p)
     p.add_argument("--from-seq", type=int, default=None)
     p.add_argument("--to-seq", type=int, default=None)
+    p.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help=(
+            "Verify only what is new since the last run. Keeps the last verified seq "
+            "and its hash in this file; keep it where the database's writers cannot reach."
+        ),
+    )
     p.add_argument(
         "--check-anchors",
         action="store_true",
