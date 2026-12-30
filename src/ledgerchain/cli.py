@@ -14,6 +14,8 @@ import json
 import os
 import sys
 from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import create_engine
@@ -54,27 +56,134 @@ def cmd_init_db(args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class Watermark:
+    """What ``verify --state-file`` remembers between runs.
+
+    ``seq`` and ``entry_hash`` are the last entry that verified.
+    ``anchors_through`` is the ``to_seq`` up to which every checkpoint's
+    anchor has been read back and matched; a checkpoint past it is checked
+    again on every ``--check-anchors`` run until its anchor verifies.
+    """
+
+    seq: int
+    entry_hash: str
+    anchors_through: int = 0
+
+
+def read_watermark(path: Path) -> Watermark | None:
+    """The watermark a previous ``verify --state-file`` saved.
+
+    ``None`` when the file does not exist yet. A file that exists but cannot
+    be read as a watermark is an error: starting over would quietly forget
+    what the last run pinned.
+    """
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        state = json.loads(text)
+        seq, entry_hash = state["seq"], state["entry_hash"]
+        anchors_through = state.get("anchors_through", 0)
+        if type(seq) is not int or seq < 1 or not isinstance(entry_hash, str):
+            raise ValueError("seq must be a positive integer and entry_hash a string")
+        if type(anchors_through) is not int or anchors_through < 0:
+            raise ValueError("anchors_through must be a non-negative integer")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(
+            f"state file {path} is not a verify watermark ({type(exc).__name__}: {exc}). "
+            "Fix it, or delete it to run a full verify and start again."
+        ) from exc
+    return Watermark(seq, entry_hash, anchors_through)
+
+
+def write_watermark(path: Path, watermark: Watermark) -> None:
+    """Replace the file in one step, so a crash leaves the old watermark."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(asdict(watermark)) + "\n")
+    os.replace(tmp, path)
+
+
+def _anchors_settled(
+    rows: Sequence[LedgerCheckpoint], reports: Sequence[dict[str, Any]], through: int
+) -> int:
+    """How far anchors are verified after a passing check: up to the first
+    checkpoint that has no anchor yet, or the first gap between rows."""
+    by_id = {r["id"]: r for r in reports if "id" in r}
+    for cp in sorted(rows, key=lambda cp: cp.from_seq):
+        if cp.to_seq <= through:
+            continue
+        if cp.from_seq != through + 1 or by_id[cp.id].get("unanchored"):
+            break
+        through = cp.to_seq
+    return through
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
+    state_file: Path | None = args.state_file
+    if state_file is not None and (args.from_seq is not None or args.to_seq is not None):
+        raise SystemExit("--state-file chooses the range itself: drop --from-seq and --to-seq")
+    watermark = read_watermark(state_file) if state_file is not None else None
+    from_seq: int | None = args.from_seq
+    anchors_through = watermark.anchors_through if watermark is not None else 0
+
     engine, session = _session(resolve_database_url(args.database_url))
     try:
-        result = verify_chain(session, from_seq=args.from_seq, to_seq=args.to_seq)
+        if watermark is not None:
+            from_seq = watermark.seq + 1
+            if args.check_anchors:
+                # Everything past the last verified anchor has no outside
+                # witness yet, so it is walked again, however far behind the
+                # watermark that is. The scope comes from the state file, not
+                # from rows that could be deleted: every checkpoint entry in
+                # it must have a row, and a row is compared with an anchor
+                # only after it is checked against rehashed entries.
+                from_seq = min(from_seq, anchors_through + 1)
+        result = verify_chain(
+            session,
+            from_seq=from_seq,
+            to_seq=args.to_seq,
+            pin=(watermark.seq, watermark.entry_hash) if watermark is not None else None,
+        )
         body = result.to_dict()
         anchors_ok = True
         if args.check_anchors:
+            # The listed checkpoints can start before the range: one whose
+            # entry is in range is checked even if its entries are not.
+            anchors_from = min([result.from_seq, *(s["from_seq"] for s in result.checkpoints)])
+            if state_file is not None:
+                # The bucket is listed from the saved bound whatever rows the
+                # database still has: an anchor whose row is gone must fail.
+                anchors_from = min(anchors_from, anchors_through + 1)
             rows = [session.get(LedgerCheckpoint, s["id"]) for s in result.checkpoints]
+            checked = [cp for cp in rows if cp is not None]
             anchors_ok, anchor_reports = verify_anchors(
-                [cp for cp in rows if cp is not None],
-                from_seq=args.from_seq or 1,
+                checked,
+                from_seq=anchors_from,
                 to_seq=args.to_seq,
                 config=AnchorConfig.from_env(),
             )
             body["anchors"] = anchor_reports
             body["anchors_valid"] = anchors_ok
+            if anchors_ok:
+                anchors_through = _anchors_settled(checked, anchor_reports, anchors_through)
     finally:
         session.close()
         engine.dispose()
+    ok = result.valid and anchors_ok
+    if state_file is not None:
+        # Only a run that passed everything it was asked to check moves the
+        # watermark. An empty ledger has nothing to pin yet.
+        saved = ok and result.last_hash is not None
+        if saved and result.last_hash is not None:
+            write_watermark(
+                state_file, Watermark(result.last_seq, result.last_hash, anchors_through)
+            )
+        body["state"] = {"resumed_from": watermark.seq if watermark else None, "saved": saved}
     _emit(body)
-    return 0 if result.valid and anchors_ok else 1
+    return 0 if ok else 1
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
@@ -129,6 +238,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_db(p)
     p.add_argument("--from-seq", type=int, default=None)
     p.add_argument("--to-seq", type=int, default=None)
+    p.add_argument(
+        "--state-file",
+        type=Path,
+        default=None,
+        help=(
+            "Verify only what is new since the last run. Keeps the last verified seq "
+            "and its hash in this file; keep it where the database's writers cannot reach."
+        ),
+    )
     p.add_argument(
         "--check-anchors",
         action="store_true",

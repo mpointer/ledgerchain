@@ -5,6 +5,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Incremental verification. `ledgerchain verify --state-file PATH` verifies
+  only the entries added since the last run. The file holds the seq and
+  hash of the last verified entry. The first run is a full verify, a failed
+  run leaves the file as it was, and an unreadable file is an error.
+  `--state-file` cannot be combined with `--from-seq` or `--to-seq`.
+  With `--check-anchors` the file also records how far anchors have
+  verified, and each `--check-anchors` run starts right after the last
+  verified anchor, so a checkpoint with no anchor yet is checked again
+  until it has one.
+- `verify_chain(..., pin=(seq, entry_hash))` holds the chain to a hash
+  kept outside the database. The result is invalid if the entry at that
+  seq was rewritten or is gone. Without it, a partial range trusts the row
+  at `from_seq - 1` as stored.
+- `VerifyResult` has `from_seq`, `last_seq` and `last_hash`, also in
+  `to_dict()` and the CLI output: the range that was checked, and the
+  watermark for the next run.
+
+### Changed
+
+- Partial ranges check more checkpoints. The first checkpoint in a range
+  must chain from its predecessor, which is looked up outside the range; a
+  missing or disagreeing predecessor row now fails. A checkpoint whose
+  ledger entry is in the range has its root recomputed even when every
+  entry it covers is before the range. A range that passed before can fail
+  now if its checkpoint rows were already inconsistent. Two checkpoint rows
+  ending at the same seq just before the range also fail. Full verifies
+  are unchanged.
+
+### Fixed
+
+- `verify_chain(from_seq=head + 1)`, a range with nothing new in it,
+  reported a forged head. The head is now compared with the entry the range
+  starts from.
+
 ## [0.3.1] - 2026-12-29
 
 No schema or API change. Upgrade in place from 0.3.0.

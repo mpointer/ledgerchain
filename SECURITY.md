@@ -21,6 +21,11 @@
   independent witness, and `verify_anchor` compares the live chain against
   it. Anchoring is eventually consistent by design, so the window between a
   checkpoint and its anchor is not covered.
+- Incremental verification (`verify --state-file`, or `verify_chain` with
+  `pin`) checks only entries after its watermark, and pins
+  the watermark entry's hash so a re-chained history is caught. It does
+  not read earlier entries again, or anchors before the last verified one. A full
+  verify is still needed on a schedule.
 - Entries are not signed. The chain proves integrity and order, not
   authorship. Sign the payloads you care about before appending them.
 - Timestamps come from the application clock and are hashed as given. A
