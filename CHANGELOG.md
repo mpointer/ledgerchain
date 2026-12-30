@@ -27,12 +27,15 @@ The library and the schema must change together: 0.5 does not run on the
      `chain_id`, dropping `id` and its CHECK constraint;
    - adds unique indexes on `ledger_checkpoint (chain_id, from_seq)` and
      `(chain_id, to_seq)`;
+   - adds the partial index `ix_decision_ledger_chain_records` on
+     `decision_ledger (subject_uri) WHERE event_type = 'ledger.chain'`;
    - reinstalls the immutability triggers if they were installed.
 
    On PostgreSQL the key change rebuilds the primary-key index under an
    exclusive lock on `decision_ledger`; allow time for a large ledger. On
    SQLite the two tables are rebuilt in one transaction, and a failure
-   leaves the schema as it was.
+   leaves the schema as it was. `upgrade_schema` handles PostgreSQL and
+   SQLite only; on another database make the changes above by hand.
 4. Run `ledgerchain verify`. No hashed column changes, so the chain, its
    checkpoints, its anchors and an existing `--state-file` verify as
    before, and anchor keys for the shared chain are unchanged.
@@ -84,7 +87,8 @@ Code changes you may need:
   and `checkpoint --all-chains`; `upgrade-db`. A `--state-file` belongs to
   one chain and is refused for another. `verify --all-chains
   --check-anchors` also fails if the bucket holds anchors for a chain the
-  database does not have.
+  database does not have. `checkpoint --chain-id` exits 1 for a chain that
+  does not exist.
 - `upgrade_schema(connection_or_engine)` brings a 0.3 or 0.4 schema up to
   date.
 - `CheckpointConflictError`, raised by `build_checkpoint(commit=False)`

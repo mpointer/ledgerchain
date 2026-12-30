@@ -91,6 +91,7 @@ def assert_upgraded(engine, before: dict, *, triggers: bool) -> None:
     assert {
         "ix_decision_ledger_tenant_event_ts",
         "ix_decision_ledger_tenant_subject_seq",
+        "ix_decision_ledger_chain_records",
     } <= kept
 
     with sessionmaker(bind=engine)() as session:
@@ -311,3 +312,12 @@ def test_upgrade_refuses_a_table_left_by_a_half_finished_upgrade(engines):
         conn.execute(text("CREATE TABLE decision_ledger__old (seq BIGINT)"))
     with pytest.raises(RuntimeError, match="decision_ledger__old is left from an upgrade"):
         upgrade_schema(engine)
+
+
+def test_upgrade_adds_the_chain_records_index_when_only_it_is_missing(engines):
+    engine, _ = engines
+    create_all(engine, immutable=False)
+    with engine.begin() as conn:
+        conn.execute(text("DROP INDEX ix_decision_ledger_chain_records"))
+    assert upgrade_schema(engine) == ["decision_ledger: index on the records of named chains"]
+    assert upgrade_schema(engine) == []

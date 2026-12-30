@@ -23,6 +23,7 @@ from .writer import (
     REDACTION_EVENT_TYPE,
     RESERVED_EVENT_TYPES,
     SHARED_CHAIN,
+    chain_subject_uri,
     compute_entry_hash,
     payload_digest,
 )
@@ -94,6 +95,7 @@ def verify_chain(
     check_checkpoints: bool = True,
     pin: tuple[int, str] | None = None,
     chain_id: str = SHARED_CHAIN,
+    _registry: dict[str, list[str]] | None = None,
 ) -> VerifyResult:
     """Recompute every hash in ``[from_seq, to_seq]`` of one chain and
     compare to storage.
@@ -139,7 +141,8 @@ def verify_chain(
             f"pin must name an entry from from_seq - 1 to to_seq: seq={pin[0]} is outside the range"
         )
     if chain_id != SHARED_CHAIN:
-        problem = _registry_problem(session, chain_id, registered_chains(session))
+        registry = _registry if _registry is not None else registered_chains(session, chain_id)
+        problem = _registry_problem(session, chain_id, registry)
         if problem is not None:
             return VerifyResult(
                 valid=False,
@@ -575,27 +578,31 @@ class LedgerVerifyResult:
         }
 
 
-def registered_chains(session: Session) -> dict[str, list[str]]:
+def registered_chains(session: Session, chain_id: str | None = None) -> dict[str, list[str]]:
     """Named chains the shared chain has recorded: ``{chain_id: [genesis
-    hashes]}``, in the order they were created.
+    hashes]}``, in the order they were created. With ``chain_id``, only that
+    chain's record.
 
     Read from the ``ledger.chain`` entries, which :func:`verify_chain` covers when
     it walks the shared chain. More than one hash for a name means it was
     recorded twice, which the writer never does.
     """
     found: dict[str, list[str]] = {}
-    records = session.scalars(
-        select(DecisionLedgerEntry)
-        .where(
-            DecisionLedgerEntry.chain_id == SHARED_CHAIN,
-            DecisionLedgerEntry.event_type == CHAIN_EVENT_TYPE,
-        )
-        .order_by(DecisionLedgerEntry.seq.asc())
+    query = select(DecisionLedgerEntry).where(
+        DecisionLedgerEntry.chain_id == SHARED_CHAIN,
+        DecisionLedgerEntry.event_type == CHAIN_EVENT_TYPE,
     )
-    for record in records:
+    if chain_id is not None:
+        query = query.where(DecisionLedgerEntry.subject_uri == chain_subject_uri(chain_id))
+    for record in session.scalars(query.order_by(DecisionLedgerEntry.seq.asc())):
         payload = record.payload or {}
         name, genesis_hash = payload.get("chain_id"), payload.get("genesis_hash")
-        if isinstance(name, str) and isinstance(genesis_hash, str):
+        if (
+            isinstance(name, str)
+            and isinstance(genesis_hash, str)
+            and chain_id in (None, name)
+            and record.subject_uri == chain_subject_uri(name)
+        ):
             found.setdefault(name, []).append(genesis_hash)
     return found
 
@@ -630,7 +637,9 @@ def verify_ledger(session: Session, *, check_checkpoints: bool = True) -> Ledger
     missing: list[str] = []
     unregistered: list[str] = []
     for name in [*registry, *sorted(present - set(registry))]:
-        chains[name] = verify_chain(session, chain_id=name, check_checkpoints=check_checkpoints)
+        chains[name] = verify_chain(
+            session, chain_id=name, check_checkpoints=check_checkpoints, _registry=registry
+        )
         problem = _registry_problem(session, name, registry)
         if problem is not None:
             (unregistered if problem[0] == "unregistered" else missing).append(name)

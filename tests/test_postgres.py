@@ -282,6 +282,17 @@ def test_named_chain_checkpoints_redaction_and_triggers(pg):
         pg.execute(text("UPDATE ledger_checkpoint SET chain_id = 'other'"))
         pg.commit()
     pg.rollback()
+    for chain_id, seq in (("acme", 1), ("", 1), ("", 2)):  # genesis entries, chain record
+        with pytest.raises(Exception, match="append-only"):
+            pg.execute(
+                text(
+                    "UPDATE decision_ledger SET payload = 'null'::jsonb, payload_salt = NULL "
+                    "WHERE chain_id = :c AND seq = :s"
+                ),
+                {"c": chain_id, "s": seq},
+            )
+            pg.commit()
+        pg.rollback()
     with pytest.raises(Exception, match="uq_ledger_checkpoint_chain_from"):
         pg.execute(
             text(

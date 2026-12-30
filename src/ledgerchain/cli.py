@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from .anchor import (
@@ -31,7 +31,7 @@ from .anchor import (
 )
 from .checkpoint import build_checkpoint
 from .immutability import create_all, upgrade_schema
-from .models import LedgerCheckpoint
+from .models import LedgerCheckpoint, LedgerHead
 from .verify import VerifyResult, registered_chains, verify_chain, verify_ledger
 
 
@@ -255,7 +255,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if chain_id == "":
             # Say what was not checked: a run on the shared chain reads
             # nothing of the chains it recorded.
-            body["other_chains"] = sorted(registered_chains(session))
+            body["other_chains"] = sorted(
+                session.scalars(select(LedgerHead.chain_id).where(LedgerHead.chain_id != ""))
+            )
         anchors_ok = True
         if args.check_anchors:
             # The listed checkpoints can start before the range: one whose
@@ -297,6 +299,10 @@ def cmd_checkpoint(args: argparse.Namespace) -> int:
     reports: list[dict[str, Any]] = []
     try:
         chains = ["", *registered_chains(session)] if args.all_chains else [args.chain_id]
+        if args.chain_id and not registered_chains(session, args.chain_id):
+            # A mistyped name must not look like "nothing new to checkpoint".
+            _emit({"ok": False, "error": f"chain {args.chain_id!r} does not exist"})
+            return 1
         for chain_id in chains:
             result = build_checkpoint(session, tenant_id=args.tenant_id, chain_id=chain_id)
             report: dict[str, Any] = {

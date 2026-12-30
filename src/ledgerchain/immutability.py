@@ -219,6 +219,7 @@ def create_all(engine: Engine, *, immutable: bool = True) -> None:
 
 
 _CHAIN_COLUMN = "chain_id VARCHAR(255) NOT NULL DEFAULT ''"
+_RECORDS_INDEX = "ix_decision_ledger_chain_records"
 _CHECKPOINT_INDEXES = (
     ("uq_ledger_checkpoint_chain_from", "chain_id, from_seq"),
     ("uq_ledger_checkpoint_chain_to", "chain_id, to_seq"),
@@ -237,6 +238,8 @@ def upgrade_schema(target: Connection | Engine) -> list[str]:
     Returns the steps it took, empty when the schema is already current or
     the tables do not exist yet. Triggers that were installed are installed
     again in their current form; a schema without them stays without.
+    Only PostgreSQL and SQLite are handled; on another database apply the
+    changes listed in the CHANGELOG by hand.
 
     Raises ``RuntimeError`` before changing anything if two checkpoint rows
     start or end at the same seq: that ledger already has a forked
@@ -278,13 +281,23 @@ def upgrade_schema(target: Connection | Engine) -> list[str]:
         return list(inspect(target).get_pk_constraint(table)["constrained_columns"])
 
     ledger_done = primary_key("decision_ledger") == ["chain_id", "seq"]
+    records_index = next(
+        ix for ix in metadata.tables["decision_ledger"].indexes if ix.name == _RECORDS_INDEX
+    )
+    records_done = _RECORDS_INDEX in {
+        ix["name"] for ix in inspect(target).get_indexes("decision_ledger")
+    }
     head_done = primary_key("ledger_head") == ["chain_id"]
     indexes = {ix["name"] for ix in inspect(target).get_indexes("ledger_checkpoint")}
     checkpoint_done = "chain_id" in columns("ledger_checkpoint") and all(
         name in indexes for name, _ in _CHECKPOINT_INDEXES
     )
-    if ledger_done and head_done and checkpoint_done:
+    if ledger_done and head_done and checkpoint_done and records_done:
         return []
+    quote = target.dialect.identifier_preparer.quote
+
+    def pk_name(table: str) -> str:
+        return quote(inspect(target).get_pk_constraint(table)["name"] or f"{table}_pkey")
 
     # Every check comes before the first change.
     for table in metadata.sorted_tables:
@@ -359,19 +372,18 @@ def upgrade_schema(target: Connection | Engine) -> list[str]:
                     "decision_ledger: add chain_id",
                     f"ALTER TABLE decision_ledger ADD COLUMN {_CHAIN_COLUMN}",
                 )
-            name = inspect(target).get_pk_constraint("decision_ledger")["name"]
             run(
                 "decision_ledger: primary key (chain_id, seq)",
-                f'ALTER TABLE decision_ledger DROP CONSTRAINT "{name}", '
+                f"ALTER TABLE decision_ledger DROP CONSTRAINT {pk_name('decision_ledger')}, "
                 "ADD PRIMARY KEY (chain_id, seq)",
             )
         if not head_done:
-            name = inspect(target).get_pk_constraint("ledger_head")["name"]
             run(
                 "ledger_head: one row per chain, keyed by chain_id",
                 f"ALTER TABLE ledger_head ADD COLUMN IF NOT EXISTS {_CHAIN_COLUMN}",
                 "ALTER TABLE ledger_head DROP CONSTRAINT IF EXISTS ck_ledger_head_singleton",
-                f'ALTER TABLE ledger_head DROP CONSTRAINT "{name}", ADD PRIMARY KEY (chain_id)',
+                f"ALTER TABLE ledger_head DROP CONSTRAINT {pk_name('ledger_head')}, "
+                "ADD PRIMARY KEY (chain_id)",
                 "ALTER TABLE ledger_head DROP COLUMN IF EXISTS id",
                 "ALTER TABLE ledger_head ALTER COLUMN chain_id DROP DEFAULT",
             )
@@ -382,6 +394,11 @@ def upgrade_schema(target: Connection | Engine) -> list[str]:
         if not head_done:
             _sqlite_rebuild(target, metadata.tables["ledger_head"], columns("ledger_head"))
             steps.append("ledger_head: rebuilt, one row per chain, keyed by chain_id")
+
+    # A rebuilt table comes with all its indexes.
+    if _RECORDS_INDEX not in {ix["name"] for ix in inspect(target).get_indexes("decision_ledger")}:
+        records_index.create(target)
+        steps.append("decision_ledger: index on the records of named chains")
 
     if had_triggers:
         install_immutability(target)
@@ -395,7 +412,9 @@ def _sqlite_rebuild(conn: Connection, table: Table, old_columns: set[str]) -> No
     table had no such column."""
     old = f"{table.name}__old"
     for index in inspect(conn).get_indexes(table.name):
-        conn.execute(text(f'DROP INDEX "{index["name"]}"'))
+        name = index["name"]
+        assert name is not None
+        conn.execute(text(f"DROP INDEX {conn.dialect.identifier_preparer.quote(name)}"))
     conn.execute(text(f"ALTER TABLE {table.name} RENAME TO {old}"))
     table.create(conn)
     names = [c.name for c in table.columns]

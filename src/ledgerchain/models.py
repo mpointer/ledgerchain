@@ -121,6 +121,14 @@ class DecisionLedgerEntry(Base):
     __table_args__ = (
         Index("ix_decision_ledger_tenant_subject_seq", "tenant_id", "subject_uri", "seq"),
         Index("ix_decision_ledger_tenant_event_ts", "tenant_id", "event_type", "ts"),
+        # The records of named chains, which every verify of one looks up.
+        # Partial, so it holds one row per chain however long the ledger is.
+        Index(
+            "ix_decision_ledger_chain_records",
+            "subject_uri",
+            postgresql_where=text("event_type = 'ledger.chain'"),
+            sqlite_where=text("event_type = 'ledger.chain'"),
+        ),
     )
 
     def to_dict(self) -> dict[str, Any]:

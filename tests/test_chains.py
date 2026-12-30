@@ -242,7 +242,10 @@ def test_rows_moved_from_another_chain_are_detected_when_the_record_is_forged_to
     db.execute(
         update(DecisionLedgerEntry)
         .where(DecisionLedgerEntry.event_type == "ledger.chain")
-        .values(payload={"chain_id": "globex", "genesis_hash": moved})
+        .values(
+            payload={"chain_id": "globex", "genesis_hash": moved},
+            subject_uri="ledger://chains/globex",
+        )
     )
     db.commit()
 
@@ -640,3 +643,38 @@ def test_all_chains_anchor_check_finds_a_chain_only_the_bucket_remembers(
     code, body = _run(capsys, *args)
     assert code == 1 and body["anchors_valid"] is False
     assert body["anchored_chains_not_in_ledger"] == ["acme/eu"]
+
+
+def test_cli_checkpoint_of_a_chain_that_does_not_exist_fails(url, capsys):
+    code, body = _run(capsys, "checkpoint", "--database-url", url, "--chain-id", "acmee")
+    assert code == 1 and body == {"ok": False, "error": "chain 'acmee' does not exist"}
+    code, body = _run(capsys, "checkpoint", "--database-url", url, "--chain-id", "acme")
+    assert code == 0 and body["checkpoint"]["chain_id"] == "acme"
+
+
+def test_registered_chains_can_look_up_one_chain(db):
+    _append(db, "acme", i=1)
+    _append(db, "acme/eu", i=1)
+    db.commit()
+    assert list(registered_chains(db)) == ["acme", "acme/eu"]
+    assert list(registered_chains(db, "acme/eu")) == ["acme/eu"]
+    assert registered_chains(db, "nope") == {}
+
+
+def test_a_chain_record_under_another_chains_uri_is_not_counted(db):
+    """A hand-written record whose payload names one chain and whose
+    subject_uri names another registers neither."""
+    from ledgerchain.writer import _append as raw_append
+
+    seed(db, 1)
+    raw_append(
+        db,
+        event_type="ledger.chain",
+        payload={"chain_id": "ghost", "genesis_hash": "a" * 64},
+        actor={},
+        tenant_id="t",
+        subject_uri="ledger://chains/other",
+    )
+    db.commit()
+    assert registered_chains(db) == {}
+    assert registered_chains(db, "ghost") == {} and registered_chains(db, "other") == {}
