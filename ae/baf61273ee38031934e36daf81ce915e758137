@@ -1,0 +1,32 @@
+README.md
+  s_b289113a3aa767::t_e04ef15daaf139 231-235,247
+src/ledgerchain/verify.py
+  s_b289113a3aa767::t_e04ef15daaf139 26-30,47,89,109-117,120-123,139,144,231-236,247-256,304
+src/ledgerchain/cli.py
+  s_b289113a3aa767::t_e04ef15daaf139 21,134-148,153,161-164
+tests/test_incremental.py
+  s_b289113a3aa767::t_e04ef15daaf139 24,116-146
+tests/test_s3_moto.py
+  s_b289113a3aa767::t_e04ef15daaf139 205-206,317-357
+  s_b289113a3aa767::t_d49394b41c3c0f 358
+SECURITY.md
+  s_b289113a3aa767::t_e04ef15daaf139 25
+CHANGELOG.md
+  s_b289113a3aa767::t_e04ef15daaf139 16-22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aebaf61273ee38031934e36daf81ce915e758137",
+  "prompts": {},
+  "sessions": {
+    "s_b289113a3aa767": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "65c5d539-e515-4358-9c1b-80e9096d5405",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Mike Pointer <mpointer@gmail.com>"
+    }
+  }
+}
