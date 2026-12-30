@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from .anchor import AnchorConfig, anchor_checkpoint, retry_failed_anchors, verify_anchors
@@ -134,18 +134,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if watermark is not None:
             from_seq = watermark.seq + 1
             if args.check_anchors:
-                # A checkpoint whose anchor has not verified yet stays in
-                # scope, however far behind the watermark it is. The chain is
-                # walked again from its first entry, so the row is compared
-                # with an anchor only after it is checked against entries
-                # that are themselves rehashed and lead to the watermark.
-                owed = session.execute(
-                    select(func.min(LedgerCheckpoint.from_seq)).where(
-                        LedgerCheckpoint.to_seq > anchors_through
-                    )
-                ).scalar_one_or_none()
-                if owed is not None:
-                    from_seq = min(from_seq, owed)
+                # Everything past the last verified anchor has no outside
+                # witness yet, so it is walked again, however far behind the
+                # watermark that is. The scope comes from the state file, not
+                # from rows that could be deleted: every checkpoint entry in
+                # it must have a row, and a row is compared with an anchor
+                # only after it is checked against rehashed entries.
+                from_seq = min(from_seq, anchors_through + 1)
         result = verify_chain(
             session,
             from_seq=from_seq,

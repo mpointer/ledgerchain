@@ -252,8 +252,12 @@ def test_anchor_progress_advances_once_the_anchor_verifies(tmp_path, s3, monkeyp
     capsys.readouterr()
     assert json.loads(state.read_text())["anchors_through"] == to_seq
 
-    assert main(args) == 0  # settled: that anchor is not read again
-    assert json.loads(capsys.readouterr().out)["anchors"] == []
+    # Settled. The walk restarts after the last verified anchor, which takes
+    # in that checkpoint's own entry, so only it is read again.
+    assert main(args) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["from_seq"] == to_seq + 1
+    assert [r["range"] for r in body["anchors"]] == [[1, to_seq]]
 
 
 def test_from_seq_check_anchors_covers_a_checkpoint_behind_the_range(
@@ -355,4 +359,37 @@ def test_anchor_whose_owed_checkpoint_row_was_deleted_fails(tmp_path, s3, monkey
     body = json.loads(capsys.readouterr().out)
     assert body["anchors_valid"] is False
     assert body["anchors"][0]["error"] == "anchor has no checkpoint row with this range"
+    assert state.read_text() == before
+
+
+def test_deleted_unanchored_checkpoint_row_behind_the_watermark_fails(
+    tmp_path, s3, monkeypatch, capsys
+):
+    """Nothing in the database or the bucket says a checkpoint is owed an
+    anchor any more. Its ledger entry still does."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from ledgerchain.models import LedgerCheckpoint
+
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    state = tmp_path / "verify.json"
+    engine = create_engine(url)
+    create_all(engine, immutable=False)
+    with sessionmaker(bind=engine)() as db:
+        seed(db, 2)
+        build_checkpoint(db)  # pending, never anchored
+    monkeypatch.setenv("LEDGER_ANCHOR_BUCKET", BUCKET)
+    args = ["verify", "--database-url", url, "--check-anchors", "--state-file", str(state)]
+    assert main(args) == 0
+    capsys.readouterr()
+    before = state.read_text()
+
+    with engine.begin() as conn:
+        conn.execute(LedgerCheckpoint.__table__.delete())
+    engine.dispose()
+
+    assert main(args) == 1
+    body = json.loads(capsys.readouterr().out)
+    assert body["valid"] is False and "no checkpoint row" in body["reason"]
     assert state.read_text() == before

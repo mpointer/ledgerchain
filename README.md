@@ -228,16 +228,18 @@ thing a resumed run trusts that the database cannot rewrite.
 With `--check-anchors`, the file also records how far anchors have been
 read back and matched (`anchors_through`). A checkpoint that had no anchor
 yet when the watermark passed it is checked again on every run until its
-anchor verifies. Such a run walks the chain again from that checkpoint's
-first entry, so the row is checked against rehashed entries before it is
-compared with the anchor, and a late or forged anchor is not missed. That
-makes the run as long as the backlog of unanchored checkpoints, so keep
-anchoring healthy: `anchors` in the output shows which are `unanchored`.
+anchor verifies. A `--check-anchors` run starts right after the last
+verified anchor, not at the watermark: everything past that point has no
+outside witness yet, so it is walked again, and a checkpoint row is
+checked against rehashed entries before it is compared with its anchor. A
+late or forged anchor is not missed. The run is as long as the stretch of
+ledger without a verified anchor, so keep anchoring healthy: `anchors` in
+the output shows which checkpoints are `unanchored`.
 
 A resumed run does not read entries before the watermark again. A payload
 edited or nulled there, with its `entry_hash` left alone, goes unseen until
-a full verify. An anchor that already verified is not read again either, so
-one overwritten afterwards also waits for a full verify. Run a full
+a full verify. Anchors before the last verified one are not read again
+either, so one overwritten afterwards also waits for a full verify. Run a full
 `ledgerchain verify --check-anchors` on a slower schedule as well.
 
 In the library, the same thing is two arguments and two result fields:

@@ -13,9 +13,9 @@ All notable changes to this project are documented here. The format follows
   run leaves the file as it was, and an unreadable file is an error.
   `--state-file` cannot be combined with `--from-seq` or `--to-seq`.
   With `--check-anchors` the file also records how far anchors have
-  verified. A checkpoint with no anchor yet is checked again on each run
-  until it has one, and that run walks the chain again from the
-  checkpoint's first entry.
+  verified, and each `--check-anchors` run starts right after the last
+  verified anchor, so a checkpoint with no anchor yet is checked again
+  until it has one.
 - `verify_chain(..., pin=(seq, entry_hash))` holds the chain to a hash
   kept outside the database. The result is invalid if the entry at that
   seq was rewritten or is gone. Without it, a partial range trusts the row
