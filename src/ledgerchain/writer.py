@@ -14,6 +14,7 @@ import secrets
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 from sqlalchemy import JSON, select, update
 from sqlalchemy.orm import Session
@@ -34,7 +35,19 @@ CHECKPOINT_EVENT_TYPE = "checkpoint"
 REDACTION_EVENT_TYPE = "redaction"
 """Reserved for entries written by :meth:`LedgerWriter.redact`."""
 
-RESERVED_EVENT_TYPES = (GENESIS_EVENT_TYPE, CHECKPOINT_EVENT_TYPE, REDACTION_EVENT_TYPE)
+CHAIN_EVENT_TYPE = "chain"
+"""Reserved. Written to the shared chain when a named chain is created."""
+
+RESERVED_EVENT_TYPES = (
+    GENESIS_EVENT_TYPE,
+    CHECKPOINT_EVENT_TYPE,
+    REDACTION_EVENT_TYPE,
+    CHAIN_EVENT_TYPE,
+)
+
+SHARED_CHAIN = ""
+"""``chain_id`` of the shared chain: the only chain unless a caller names
+another, and the one that records every other chain's creation."""
 
 GENESIS_ACTOR: dict[str, Any] = {"kind": "system", "sub": "ledger-writer"}
 
@@ -120,16 +133,32 @@ class LedgerWriter:
         tenant_id: str,
         subject_uri: str | None = None,
         ts: datetime | None = None,
+        chain_id: str = SHARED_CHAIN,
     ) -> DecisionLedgerEntry:
-        """Append one entry to the hash chain.
+        """Append one entry to a hash chain.
 
-        Locks ``ledger_head`` (``SELECT ... FOR UPDATE``; on SQLite this
-        degrades to the file writer lock), lazily creates the genesis entry
-        on a cold ledger, then inserts the requested entry chained onto the
-        current head.
+        Locks the chain's ``ledger_head`` row (``SELECT ... FOR UPDATE``; on
+        SQLite this degrades to the file writer lock), lazily creates the
+        genesis entry on a cold chain, then inserts the requested entry
+        chained onto the current head.
+
+        ``chain_id`` picks the chain. The default is the shared chain, where
+        every append waits for the one before it to commit. Pass a name,
+        such as the tenant id, to give those entries their own chain with
+        their own ``seq`` and head lock: appends to different chains do not
+        wait for each other. The price is order: entries on different
+        chains have no provable order between them. The first append to a
+        new chain also writes a ``chain`` entry to the shared chain, so a
+        chain cannot be deleted whole without leaving a record; that one
+        append does take the shared lock.
+
+        A transaction that appends to more than one chain holds each
+        chain's lock until it commits. Append to them in the same order
+        everywhere, or two such transactions can deadlock.
 
         ``event_type`` is caller-defined, except ``"genesis"``,
-        ``"checkpoint"`` and ``"redaction"``, which are reserved: the
+        ``"checkpoint"``, ``"redaction"`` and ``"chain"``, which are
+        reserved: the
         verifier trusts those entries as records of what ledgerchain did.
         ``payload`` and ``actor`` must be JSON-serializable per
         RFC 8785; a ``set`` or a non-string key raises
@@ -149,6 +178,7 @@ class LedgerWriter:
             tenant_id=tenant_id,
             subject_uri=subject_uri,
             ts=ts,
+            chain_id=chain_id,
         )
 
     @staticmethod
@@ -159,8 +189,12 @@ class LedgerWriter:
         actor: Mapping[str, Any],
         tenant_id: str,
         reason: str,
+        chain_id: str = SHARED_CHAIN,
     ) -> DecisionLedgerEntry:
         """Erase entry ``seq``'s payload for good, keeping the chain intact.
+
+        ``seq`` counts within ``chain_id``; the redaction entry goes on the
+        same chain.
 
         Sets the payload to JSON null and deletes its salt; every hashed
         column stays as it was, so ``entry_hash``, checkpoints and anchors
@@ -182,11 +216,16 @@ class LedgerWriter:
         """
         # Locked and re-read: a copy cached in this session could miss a
         # redaction another session just committed.
-        entry = session.get(DecisionLedgerEntry, seq, populate_existing=True, with_for_update=True)
+        entry = session.get(
+            DecisionLedgerEntry,
+            {"chain_id": chain_id, "seq": seq},
+            populate_existing=True,
+            with_for_update=True,
+        )
         if entry is None:
             raise LookupError(f"no ledger entry at seq={seq}")
-        # seq is global across tenants: a caller authorized for one tenant
-        # must not erase another's entry with it.
+        # A chain can hold several tenants: a caller authorized for one
+        # must not erase another's entry by its seq.
         if entry.tenant_id != tenant_id:
             raise PermissionError(f"entry seq={seq} does not belong to tenant {tenant_id!r}")
         if entry.event_type in RESERVED_EVENT_TYPES:
@@ -195,7 +234,7 @@ class LedgerWriter:
             raise ValueError(f"entry seq={seq} is already redacted")
         session.execute(
             update(DecisionLedgerEntry)
-            .where(DecisionLedgerEntry.seq == seq)
+            .where(DecisionLedgerEntry.chain_id == chain_id, DecisionLedgerEntry.seq == seq)
             .values(payload=JSON.NULL, payload_salt=None)
         )
         session.expire(entry, ["payload", "payload_salt"])
@@ -205,6 +244,7 @@ class LedgerWriter:
             payload={"seq": seq, "reason": reason},
             actor=actor,
             tenant_id=tenant_id,
+            chain_id=chain_id,
         )
 
 
@@ -217,21 +257,22 @@ def _append(
     tenant_id: str,
     subject_uri: str | None = None,
     ts: datetime | None = None,
+    chain_id: str = SHARED_CHAIN,
 ) -> DecisionLedgerEntry:
     """``LedgerWriter.append`` without the reserved-type check, for this package."""
     if ts is not None and ts.tzinfo is None:
         raise ValueError("ts must be timezone-aware")
+    if not isinstance(chain_id, str) or len(chain_id) > 255:
+        raise ValueError("chain_id must be a string of at most 255 characters")
 
-    # populate_existing: a head already in the identity map (e.g. read
-    # unlocked earlier in this session) would otherwise keep its stale
-    # last_seq even though FOR UPDATE just returned the current row.
-    head = session.execute(
-        select(LedgerHead).with_for_update().execution_options(populate_existing=True)
-    ).scalar_one_or_none()
-    if head is None:
-        head = _create_genesis(session, tenant_id=tenant_id)
+    head = lock_head(session, chain_id)
+    if head is None and chain_id != SHARED_CHAIN:
+        head = _create_chain(session, chain_id=chain_id, tenant_id=tenant_id)
+    elif head is None:
+        head = _create_genesis(session, tenant_id=tenant_id, chain_id=SHARED_CHAIN)
 
     entry = _build_entry(
+        chain_id=chain_id,
         seq=head.last_seq + 1,
         prev_hash=head.last_hash,
         event_type=event_type,
@@ -248,8 +289,22 @@ def _append(
     return entry
 
 
+def lock_head(session: Session, chain_id: str) -> LedgerHead | None:
+    """The chain's head row, locked for this transaction and freshly read."""
+    # populate_existing: a head already in the identity map (e.g. read
+    # unlocked earlier in this session) would otherwise keep its stale
+    # last_seq even though FOR UPDATE just returned the current row.
+    return session.execute(
+        select(LedgerHead)
+        .where(LedgerHead.chain_id == chain_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+
+
 def _build_entry(
     *,
+    chain_id: str,
     seq: int,
     prev_hash: str,
     event_type: str,
@@ -280,6 +335,7 @@ def _build_entry(
         hash_version=HASH_VERSION,
     )
     return DecisionLedgerEntry(
+        chain_id=chain_id,
         seq=seq,
         hash_version=HASH_VERSION,
         tenant_id=tenant_id,
@@ -295,25 +351,64 @@ def _build_entry(
     )
 
 
-def _create_genesis(session: Session, *, tenant_id: str) -> LedgerHead:
-    """First-ever append: seed the ``seq=1`` genesis entry and the head row.
+def _create_genesis(session: Session, *, tenant_id: str, chain_id: str) -> LedgerHead:
+    """First append to a chain: seed its ``seq=1`` genesis entry and head row.
 
     There is no head row to lock yet, so two processes racing their very
-    first append could both reach this. The primary key on ``ledger_head``
-    and the unique ``entry_hash`` turn that race into an ``IntegrityError``
-    for the loser rather than a silent double genesis.
+    first append could both reach this. The primary keys on ``ledger_head``
+    and ``decision_ledger`` turn that race into an ``IntegrityError`` for
+    the loser rather than a silent double genesis.
+
+    A named chain's genesis payload carries its name. Every later entry
+    hashes back to it, so rows cannot be passed off as another chain's.
     """
     genesis = _build_entry(
+        chain_id=chain_id,
         seq=1,
         prev_hash=GENESIS_PREV_HASH,
         event_type=GENESIS_EVENT_TYPE,
-        payload={},
+        payload={} if chain_id == SHARED_CHAIN else {"chain_id": chain_id},
         actor=GENESIS_ACTOR,
         tenant_id=tenant_id,
         subject_uri=None,
     )
     session.add(genesis)
-    head = LedgerHead(id=True, last_seq=genesis.seq, last_hash=genesis.entry_hash)
+    head = LedgerHead(chain_id=chain_id, last_seq=genesis.seq, last_hash=genesis.entry_hash)
     session.add(head)
     session.flush()
+    return head
+
+
+def chain_subject_uri(chain_id: str) -> str:
+    return "ledger://chains/" + quote(chain_id, safe="")
+
+
+def _create_chain(session: Session, *, chain_id: str, tenant_id: str) -> LedgerHead:
+    """Create a named chain and record it in the shared chain.
+
+    The shared head is locked first, then the new head is inserted. A
+    transaction that already holds the shared lock can therefore create a
+    chain without deadlocking against another creator of the same chain.
+
+    The ``chain`` entry names the new chain and its genesis hash. It is the
+    registry a full verify reads: a chain that was deleted whole, or
+    swapped for a fresh one, no longer matches it.
+    """
+    if lock_head(session, SHARED_CHAIN) is None:
+        _create_genesis(session, tenant_id=tenant_id, chain_id=SHARED_CHAIN)
+    # Another transaction may have created the chain while this one waited
+    # for the shared lock.
+    existing = lock_head(session, chain_id)
+    if existing is not None:
+        return existing
+    head = _create_genesis(session, tenant_id=tenant_id, chain_id=chain_id)
+    _append(
+        session,
+        event_type=CHAIN_EVENT_TYPE,
+        payload={"chain_id": chain_id, "genesis_hash": head.last_hash},
+        actor=GENESIS_ACTOR,
+        tenant_id=tenant_id,
+        subject_uri=chain_subject_uri(chain_id),
+        chain_id=SHARED_CHAIN,
+    )
     return head

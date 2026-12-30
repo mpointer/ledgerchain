@@ -8,13 +8,18 @@ Three tables:
     ``str(seq)`` and must be computable before the row is inserted.
 
 ``ledger_head``
-    A single-row pointer to the latest entry. Locking it with
-    ``SELECT ... FOR UPDATE`` is what serializes concurrent appends.
+    One row per chain, pointing at its latest entry. Locking it with
+    ``SELECT ... FOR UPDATE`` is what serializes concurrent appends to
+    that chain.
 
 ``ledger_checkpoint``
-    Merkle checkpoints over contiguous ``seq`` ranges, chained to each
-    other via ``prev_checkpoint_root``, optionally anchored to external
-    storage.
+    Merkle checkpoints over contiguous ``seq`` ranges of one chain, chained
+    to each other via ``prev_checkpoint_root``, optionally anchored to
+    external storage.
+
+Every table carries ``chain_id``. The shared chain is ``""`` and is the
+only one unless a caller names another; each chain has its own ``seq``
+starting at 1.
 
 The models live on their own ``Base`` so the package does not depend on
 the host application's declarative base. Add ``ledgerchain.metadata`` to
@@ -30,7 +35,6 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     BigInteger,
-    Boolean,
     CheckConstraint,
     DateTime,
     Index,
@@ -90,6 +94,10 @@ class DecisionLedgerEntry(Base):
 
     __tablename__ = "decision_ledger"
 
+    # Declared first: the primary key is (chain_id, seq).
+    chain_id: Mapped[str] = mapped_column(
+        String(255), primary_key=True, default="", server_default=text("''")
+    )
     seq: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
     # server_default 1: rows written before the column existed are version 1.
     hash_version: Mapped[int] = mapped_column(
@@ -118,6 +126,7 @@ class DecisionLedgerEntry(Base):
     def to_dict(self) -> dict[str, Any]:
         """Plain-JSON view of the row. Hashes are full 64-hex digests."""
         return {
+            "chain_id": self.chain_id,
             "seq": self.seq,
             "hash_version": self.hash_version,
             "tenant_id": self.tenant_id,
@@ -133,36 +142,43 @@ class DecisionLedgerEntry(Base):
         }
 
     def __repr__(self) -> str:  # pragma: no cover
-        return f"<DecisionLedgerEntry(seq={self.seq}, event_type={self.event_type!r})>"
+        return (
+            f"<DecisionLedgerEntry(chain_id={self.chain_id!r}, seq={self.seq}, "
+            f"event_type={self.event_type!r})>"
+        )
 
 
 class LedgerHead(Base):
-    """Single-row writer-serialization pointer.
+    """Writer-serialization pointer: one row per chain.
 
-    ``id`` is always ``True``. The CHECK constraint plus the primary key
-    make a second row impossible.
+    The primary key makes a second row for the same chain impossible.
     """
 
     __tablename__ = "ledger_head"
 
-    id: Mapped[bool] = mapped_column(Boolean, primary_key=True, default=True)
+    chain_id: Mapped[str] = mapped_column(String(255), primary_key=True, default="")
     last_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     last_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
 
-    __table_args__ = (CheckConstraint("id = true", name="ck_ledger_head_singleton"),)
-
 
 class LedgerCheckpoint(Base):
-    """Merkle checkpoint over a ``seq`` range.
+    """Merkle checkpoint over a ``seq`` range of one chain.
 
     ``prev_checkpoint_root`` carries the previous checkpoint's
     ``merkle_root`` (``None`` for the first), so the anchor payload is
     self-describing without a join back to the previous row.
+
+    Checkpoints tile a chain, so no two of one chain may start or end at
+    the same seq. The unique indexes turn a concurrent job covering the
+    same range into an ``IntegrityError`` instead of a fork.
     """
 
     __tablename__ = "ledger_checkpoint"
 
     id: Mapped[int] = mapped_column(CheckpointId, primary_key=True, autoincrement=True)
+    chain_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="", server_default=text("''")
+    )
     ts: Mapped[datetime] = mapped_column(
         UTCDateTime(timezone=True),
         nullable=False,
@@ -180,11 +196,14 @@ class LedgerCheckpoint(Base):
             "anchor_status in ('pending','anchored','failed')",
             name="ck_ledger_checkpoint_anchor_status",
         ),
+        Index("uq_ledger_checkpoint_chain_from", "chain_id", "from_seq", unique=True),
+        Index("uq_ledger_checkpoint_chain_to", "chain_id", "to_seq", unique=True),
     )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
+            "chain_id": self.chain_id,
             "ts": self.ts.isoformat() if self.ts is not None else None,
             "from_seq": self.from_seq,
             "to_seq": self.to_seq,

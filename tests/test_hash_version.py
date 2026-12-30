@@ -89,7 +89,7 @@ def _legacy_ledger(engine, n=3):
             )
             conn.execute(_INSERT_V1, row)
             prev = row["entry_hash"]
-        conn.execute(LedgerHead.__table__.insert().values(id=True, last_seq=n, last_hash=prev))
+        conn.execute(LedgerHead.__table__.insert().values(chain_id="", last_seq=n, last_hash=prev))
 
 
 def _upgrade_then_append_and_verify(engine):

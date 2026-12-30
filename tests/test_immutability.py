@@ -46,7 +46,7 @@ def test_update_is_blocked_by_the_trigger(immutable_db):
         )
         immutable_db.commit()
     immutable_db.rollback()
-    assert immutable_db.get(DecisionLedgerEntry, entry.seq).payload == {"x": 1}
+    assert immutable_db.get(DecisionLedgerEntry, ("", entry.seq)).payload == {"x": 1}
 
 
 def test_delete_is_blocked_by_the_trigger(immutable_db):
@@ -57,7 +57,7 @@ def test_delete_is_blocked_by_the_trigger(immutable_db):
         )
         immutable_db.commit()
     immutable_db.rollback()
-    assert immutable_db.get(DecisionLedgerEntry, entry.seq) is not None
+    assert immutable_db.get(DecisionLedgerEntry, ("", entry.seq)) is not None
 
 
 def test_install_is_idempotent(tmp_path):

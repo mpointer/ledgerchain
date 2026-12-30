@@ -29,7 +29,7 @@ def test_first_append_creates_genesis_then_the_requested_entry(db):
     )
     db.commit()
 
-    genesis = db.get(DecisionLedgerEntry, 1)
+    genesis = db.get(DecisionLedgerEntry, ("", 1))
     assert genesis.event_type == "genesis"
     assert genesis.prev_hash == GENESIS_PREV_HASH
     assert genesis.payload == {}
@@ -153,7 +153,7 @@ def test_explicit_timestamp_is_used_and_must_be_aware(db):
     entry = LedgerWriter.append(db, event_type="e", payload={}, actor={}, tenant_id="acme", ts=when)
     db.commit()
     db.expire_all()
-    assert db.get(DecisionLedgerEntry, entry.seq).ts == when
+    assert db.get(DecisionLedgerEntry, ("", entry.seq)).ts == when
 
     with pytest.raises(ValueError, match="timezone-aware"):
         LedgerWriter.append(
@@ -165,7 +165,7 @@ def test_timestamps_round_trip_as_utc_aware(db):
     entry = LedgerWriter.append(db, event_type="e", payload={}, actor={}, tenant_id="acme")
     db.commit()
     db.expire_all()
-    reloaded = db.get(DecisionLedgerEntry, entry.seq)
+    reloaded = db.get(DecisionLedgerEntry, ("", entry.seq))
     assert reloaded.ts.tzinfo is not None
     assert verify_chain(db).valid
 

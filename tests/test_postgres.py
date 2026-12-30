@@ -15,6 +15,7 @@ import uuid
 import pytest
 from sqlalchemy import JSON, create_engine, text
 from sqlalchemy.orm import sessionmaker
+from test_upgrade import assert_upgraded, build_legacy
 
 import ledgerchain.checkpoint as checkpoint_module
 from ledgerchain import (
@@ -23,7 +24,10 @@ from ledgerchain import (
     create_all,
     drop_immutability,
     metadata,
+    registered_chains,
+    upgrade_schema,
     verify_chain,
+    verify_ledger,
 )
 from ledgerchain.models import DecisionLedgerEntry, LedgerCheckpoint
 
@@ -33,9 +37,9 @@ pytestmark = pytest.mark.skipif(not _URL, reason="LEDGERCHAIN_TEST_DATABASE_URL 
 
 
 @pytest.fixture
-def pg():
+def pg_engine():
+    """An engine on an empty schema of its own, so runs never collide."""
     assert _URL is not None
-    # Each test gets its own schema so runs never collide.
     schema = f"lc_{uuid.uuid4().hex[:8]}"
     admin = create_engine(_URL)
     with admin.begin() as conn:
@@ -43,16 +47,23 @@ def pg():
     engine = create_engine(
         _URL, connect_args={"options": f"-csearch_path={schema}"}, pool_pre_ping=True
     )
-    create_all(engine, immutable=True)
-    session = sessionmaker(bind=engine, autoflush=False, autocommit=False)()
     try:
-        yield session
+        yield engine
     finally:
-        session.close()
         engine.dispose()
         with admin.begin() as conn:
             conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+@pytest.fixture
+def pg(pg_engine):
+    create_all(pg_engine, immutable=True)
+    session = sessionmaker(bind=pg_engine, autoflush=False, autocommit=False)()
+    try:
+        yield session
+    finally:
+        session.close()
 
 
 def _append(session, payload):
@@ -100,7 +111,7 @@ def test_trigger_blocks_update_and_delete(pg):
         )
         pg.commit()
     pg.rollback()
-    assert pg.get(DecisionLedgerEntry, entry.seq).payload == {"x": 1}
+    assert pg.get(DecisionLedgerEntry, ("", entry.seq)).payload == {"x": 1}
 
 
 def test_superuser_rewrite_after_dropping_trigger_is_detected(pg):
@@ -178,7 +189,137 @@ def test_redaction_passes_the_trigger_and_nothing_else_does(pg):
     LedgerWriter.redact(pg, seq, actor={"kind": "human"}, tenant_id="t", reason="erasure")
     pg.commit()
     pg.expire_all()
-    assert pg.get(DecisionLedgerEntry, seq).payload is None
+    assert pg.get(DecisionLedgerEntry, ("", seq)).payload is None
     result = verify_chain(pg)
     assert result.valid, result.reason
     assert result.redacted == [seq]
+
+
+# -- named chains ----------------------------------------------------------
+
+
+def _chain_append(session, chain_id, **payload):
+    return LedgerWriter.append(
+        session, event_type="e", payload=payload, actor={}, tenant_id=chain_id, chain_id=chain_id
+    )
+
+
+def test_appends_to_different_chains_do_not_wait_for_each_other(pg):
+    """The point of named chains: an open transaction on one chain blocks
+    appends to that chain only."""
+    Session = sessionmaker(bind=pg.get_bind())
+    for name in ("acme", "globex"):
+        _chain_append(pg, name, i=0)
+    _append(pg, {"shared": 0})
+
+    holder = Session()
+    _chain_append(holder, "acme", i=1)  # holds acme's head lock, uncommitted
+
+    other = Session()
+    other.execute(text("SET lock_timeout = '500ms'"))
+    assert _chain_append(other, "globex", i=1).seq == 3
+    LedgerWriter.append(other, event_type="e", payload={}, actor={}, tenant_id="t")
+    other.commit()  # neither globex nor the shared chain waited
+
+    with pytest.raises(Exception, match="lock timeout"):
+        _chain_append(other, "acme", i=2)
+    other.rollback()
+
+    holder.commit()
+    assert _chain_append(other, "acme", i=2).seq == 4
+    other.commit()
+    holder.close()
+    other.close()
+    assert verify_ledger(pg).valid
+
+
+def test_concurrent_first_appends_to_a_new_chain_record_it_once(pg):
+    _append(pg, {"warm": True})
+    Session = sessionmaker(bind=pg.get_bind())
+    barrier = threading.Barrier(4)
+    errors: list[Exception] = []
+
+    def worker(i):
+        session = Session()
+        try:
+            barrier.wait()
+            _chain_append(session, "acme", i=i)
+            session.commit()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+            session.rollback()
+        finally:
+            session.close()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert list(registered_chains(pg)) == ["acme"]
+    result = verify_chain(pg, chain_id="acme")
+    assert result.valid and result.checked_entries == 5  # genesis + four appends
+    assert verify_ledger(pg).valid
+
+
+def test_named_chain_checkpoints_redaction_and_triggers(pg):
+    _chain_append(pg, "acme", pii="x")
+    pg.commit()
+    build_checkpoint(pg, chain_id="acme")
+    LedgerWriter.redact(pg, seq=2, actor={}, tenant_id="acme", reason="gdpr", chain_id="acme")
+    pg.commit()
+    build_checkpoint(pg, chain_id="acme")
+    build_checkpoint(pg)
+    assert verify_ledger(pg).valid
+
+    with pytest.raises(Exception, match="append-only"):
+        pg.execute(text("UPDATE decision_ledger SET chain_id = 'other' WHERE chain_id = 'acme'"))
+        pg.commit()
+    pg.rollback()
+    with pytest.raises(Exception, match="append-only"):
+        pg.execute(text("UPDATE ledger_checkpoint SET chain_id = 'other'"))
+        pg.commit()
+    pg.rollback()
+    with pytest.raises(Exception, match="uq_ledger_checkpoint_chain_from"):
+        pg.execute(
+            text(
+                "INSERT INTO ledger_checkpoint (chain_id, ts, from_seq, to_seq, merkle_root, "
+                "anchor_status) SELECT chain_id, ts, from_seq, 999, merkle_root, 'pending' "
+                "FROM ledger_checkpoint WHERE chain_id = 'acme' AND from_seq = 1"
+            )
+        )
+        pg.commit()
+    pg.rollback()
+
+
+# -- schema upgrade --------------------------------------------------------
+
+
+@pytest.mark.parametrize("triggers", [False, True])
+def test_upgrade_from_the_legacy_schema(pg_engine, tmp_path, triggers):
+    scratch = create_engine(f"sqlite:///{tmp_path / 'scratch.db'}")
+    before = build_legacy(pg_engine, scratch, triggers=triggers)
+    scratch.dispose()
+
+    steps = upgrade_schema(pg_engine)
+    assert ("immutability triggers: reinstalled" in steps) is triggers
+    assert_upgraded(pg_engine, before, triggers=triggers)
+    assert upgrade_schema(pg_engine) == []
+
+
+def test_upgrade_refuses_a_forked_checkpoint_chain(pg_engine, tmp_path):
+    scratch = create_engine(f"sqlite:///{tmp_path / 'scratch.db'}")
+    build_legacy(pg_engine, scratch, triggers=False)
+    scratch.dispose()
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO ledger_checkpoint (ts, from_seq, to_seq, merkle_root, anchor_status) "
+                "SELECT ts, from_seq, 99, merkle_root, 'pending' FROM ledger_checkpoint "
+                "WHERE from_seq = 1"
+            )
+        )
+    with pytest.raises(RuntimeError, match="two checkpoints share from_seq=1"):
+        upgrade_schema(pg_engine)

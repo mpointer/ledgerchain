@@ -40,6 +40,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
+from urllib.parse import quote
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -107,28 +108,42 @@ class AnchorVerifyResult:
 
 
 def anchor_payload(checkpoint: LedgerCheckpoint) -> dict[str, Any]:
-    """``{from_seq, to_seq, merkle_root, ts, prev_checkpoint_root}``."""
-    return {
+    """``{from_seq, to_seq, merkle_root, ts, prev_checkpoint_root}``, plus
+    ``chain_id`` for a checkpoint of a named chain."""
+    payload = {
         "from_seq": checkpoint.from_seq,
         "to_seq": checkpoint.to_seq,
         "merkle_root": checkpoint.merkle_root,
         "ts": checkpoint.ts.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         "prev_checkpoint_root": checkpoint.prev_checkpoint_root,
     }
+    if checkpoint.chain_id:
+        payload["chain_id"] = checkpoint.chain_id
+    return payload
+
+
+def anchor_prefix(config: AnchorConfig, chain_id: str = "") -> str:
+    """Key prefix of one chain's anchors. The shared chain's sit directly
+    under ``config.prefix``; a named chain's under ``chains/<name>/``, with
+    the name percent-encoded."""
+    if not chain_id:
+        return config.prefix
+    return f"{config.prefix}chains/{quote(chain_id, safe='')}/"
 
 
 def anchor_key(config: AnchorConfig, checkpoint: LedgerCheckpoint) -> str:
-    return f"{config.prefix}{checkpoint.from_seq:020d}-{checkpoint.to_seq:020d}.json"
+    prefix = anchor_prefix(config, checkpoint.chain_id)
+    return f"{prefix}{checkpoint.from_seq:020d}-{checkpoint.to_seq:020d}.json"
 
 
 _ANCHOR_NAME = re.compile(r"(\d{20})-(\d{20})\.json")
 
 
 def anchor_versions(
-    config: AnchorConfig, client: ObjectStore
+    config: AnchorConfig, client: ObjectStore, chain_id: str = ""
 ) -> dict[tuple[int, int], dict[str, Any]]:
-    """Every anchored ``(from_seq, to_seq)`` under ``config.prefix``, from the
-    bucket's version listing.
+    """Every anchored ``(from_seq, to_seq)`` of one chain, from the bucket's
+    version listing.
 
     Each value holds ``version_id``, the oldest version and so the original
     witness, and ``rewritten``. ``rewritten`` is set when the key has more
@@ -138,14 +153,17 @@ def anchor_versions(
     rather than objects also sees anchors hidden behind a delete marker.
     """
     found: dict[tuple[int, int], dict[str, Any]] = {}
-    kwargs: dict[str, Any] = {"Bucket": config.bucket, "Prefix": config.prefix}
+    prefix = anchor_prefix(config, chain_id)
+    kwargs: dict[str, Any] = {"Bucket": config.bucket, "Prefix": prefix}
     position = 0  # S3 lists each key's versions newest first, across pages
     while True:
         page = client.list_object_versions(**kwargs)
         items = [(v, False) for v in page.get("Versions", [])]
         items += [(m, True) for m in page.get("DeleteMarkers", [])]
         for item, is_marker in items:
-            match = _ANCHOR_NAME.fullmatch(item["Key"][len(config.prefix) :])
+            # Other chains' anchors sit deeper under the shared prefix and
+            # do not match.
+            match = _ANCHOR_NAME.fullmatch(item["Key"][len(prefix) :])
             if not match:
                 continue
             rec = found.setdefault(
@@ -334,6 +352,7 @@ def verify_anchor(
         and anchored.get("to_seq") == checkpoint.to_seq
         and anchored.get("merkle_root") == checkpoint.merkle_root
         and anchored.get("prev_checkpoint_root") == checkpoint.prev_checkpoint_root
+        and anchored.get("chain_id", "") == checkpoint.chain_id
     )
     return AnchorVerifyResult(ok=matched, matched=matched, anchored=anchored)
 
@@ -345,10 +364,13 @@ def verify_anchors(
     to_seq: int | None = None,
     config: AnchorConfig | None = None,
     client: ObjectStore | None = None,
+    chain_id: str = "",
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """Cross-check checkpoint rows against what the bucket actually holds.
+    """Cross-check one chain's checkpoint rows against what the bucket
+    actually holds.
 
-    Pass every checkpoint overlapping ``[from_seq, to_seq]``. Starts from
+    Pass every checkpoint of ``chain_id`` overlapping ``[from_seq, to_seq]``;
+    a row of another chain fails. Starts from
     the bucket listing, so rows cannot hide from the check:
 
     - an anchor with no checkpoint row of exactly its range fails: rows
@@ -369,12 +391,18 @@ def verify_anchors(
         store = client if client is not None else default_client(cfg)
         versions = {
             r: v
-            for r, v in anchor_versions(cfg, store).items()
+            for r, v in anchor_versions(cfg, store, chain_id).items()
             if r[1] >= from_seq and (to_seq is None or r[0] <= to_seq)
         }
     except Exception as exc:  # noqa: BLE001 - report, never raise
         return False, [{"ok": False, "error": f"cannot list anchors: {type(exc).__name__}: {exc}"}]
 
+    strays = [cp for cp in checkpoints if cp.chain_id != chain_id]
+    if strays:
+        return False, [
+            {"id": cp.id, "ok": False, "error": f"checkpoint belongs to chain {cp.chain_id!r}"}
+            for cp in strays
+        ]
     rows = {(cp.from_seq, cp.to_seq) for cp in checkpoints}
     reports: list[dict[str, Any]] = [
         {"range": list(r), "ok": False, "error": "anchor has no checkpoint row with this range"}
