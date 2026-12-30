@@ -1,0 +1,21 @@
+CHANGELOG.md
+  s_b289113a3aa767::t_28a5d87e04e7a4 8-21
+pyproject.toml
+  s_b289113a3aa767::t_9928548eeefc63 7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "92b01cbac69746ed37b9b6be485062be8f0c8e01",
+  "prompts": {},
+  "sessions": {
+    "s_b289113a3aa767": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "65c5d539-e515-4358-9c1b-80e9096d5405",
+        "model": "unknown"
+      },
+      "human_author": "Mike Pointer <mpointer@gmail.com>"
+    }
+  }
+}
