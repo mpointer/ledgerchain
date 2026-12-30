@@ -45,6 +45,9 @@ RESERVED_EVENT_TYPES = (
     CHAIN_EVENT_TYPE,
 )
 
+MAX_ENCODED_CHAIN_ID = 512
+"""An object key holds 1024 bytes; this leaves room for the prefix."""
+
 SHARED_CHAIN = ""
 """``chain_id`` of the shared chain: the only chain unless a caller names
 another, and the one that records every other chain's creation."""
@@ -264,6 +267,11 @@ def _append(
         raise ValueError("ts must be timezone-aware")
     if not isinstance(chain_id, str) or len(chain_id) > 255:
         raise ValueError("chain_id must be a string of at most 255 characters")
+    if len(quote(chain_id, safe="")) > MAX_ENCODED_CHAIN_ID:
+        # The name is part of the chain's anchor keys, percent-encoded.
+        raise ValueError(
+            f"chain_id is longer than {MAX_ENCODED_CHAIN_ID} bytes once percent-encoded"
+        )
 
     head = lock_head(session, chain_id)
     if head is None and chain_id != SHARED_CHAIN:

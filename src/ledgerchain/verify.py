@@ -21,6 +21,7 @@ from .writer import (
     GENESIS_EVENT_TYPE,
     GENESIS_PREV_HASH,
     REDACTION_EVENT_TYPE,
+    RESERVED_EVENT_TYPES,
     SHARED_CHAIN,
     compute_entry_hash,
     payload_digest,
@@ -101,6 +102,11 @@ def verify_chain(
     checks that chain only. :func:`verify_ledger` checks every chain and
     that none is missing.
 
+    A named chain must be the one the shared chain recorded: a name with no
+    ``chain`` record there, no entries, or a different genesis is invalid,
+    so a mistyped name never passes. The record is read as stored; verify
+    the shared chain as well.
+
     Walks entries in ``seq`` order recomputing ``payload_sha256`` and
     ``entry_hash`` from the stored row content, checking each against the
     previous entry's hash and against a strictly contiguous ``seq``. Stops
@@ -132,6 +138,17 @@ def verify_chain(
         raise ValueError(
             f"pin must name an entry from from_seq - 1 to to_seq: seq={pin[0]} is outside the range"
         )
+    if chain_id != SHARED_CHAIN:
+        problem = _registry_problem(session, chain_id, registered_chains(session))
+        if problem is not None:
+            return VerifyResult(
+                valid=False,
+                checked_entries=0,
+                first_bad_seq=1,
+                reason=problem[1],
+                from_seq=start_seq,
+                chain_id=chain_id,
+            )
     expected_prev = GENESIS_PREV_HASH
     # Versions never go backwards: rewriting a v2 row as v1 would drop actor
     # and subject_uri from the hash.
@@ -221,6 +238,17 @@ def verify_chain(
             # A redacted payload cannot be rehashed; entry_hash still covers
             # payload_sha256, and the redaction record is checked below.
             salt = entry.payload_salt if entry.hash_version >= 2 else None
+            if entry.payload is None and entry.event_type in RESERVED_EVENT_TYPES:
+                # The writer never redacts these, and the verifier reads
+                # them: a recorded redaction does not make this one valid.
+                return result(
+                    valid=False,
+                    first_bad_seq=entry.seq,
+                    reason=(
+                        f"payload of the {entry.event_type} entry at seq={entry.seq} was "
+                        "removed: ledgerchain's own entries cannot be redacted"
+                    ),
+                )
             if entry.payload is None:
                 redacted[entry.seq] = entry.tenant_id
             elif payload_digest(entry.payload, salt) != entry.payload_sha256:
@@ -349,6 +377,28 @@ def verify_chain(
         checkpoints=checkpoints,
         redacted=list(redacted),
     )
+
+
+def _registry_problem(
+    session: Session, chain_id: str, registry: dict[str, list[str]]
+) -> tuple[str, str] | None:
+    """Why a named chain is not the one the shared chain recorded, as
+    ``(kind, reason)`` with kind ``unregistered`` or ``missing``."""
+    hashes = registry.get(chain_id)
+    if hashes is None:
+        return "unregistered", f"chain {chain_id!r} is not recorded in the shared chain"
+    if len(hashes) != 1:
+        return "missing", (
+            f"chain {chain_id!r} is recorded {len(hashes)} times in the shared chain"
+        )
+    genesis = session.get(DecisionLedgerEntry, {"chain_id": chain_id, "seq": 1})
+    if genesis is None:
+        return "missing", f"chain {chain_id!r} is recorded in the shared chain but has no entries"
+    if genesis.entry_hash != hashes[0]:
+        return "missing", (
+            f"chain {chain_id!r} does not start with the genesis the shared chain recorded"
+        )
+    return None
 
 
 def _is_genesis_of(entry: DecisionLedgerEntry, chain_id: str) -> bool:
@@ -568,24 +618,6 @@ def verify_ledger(session: Session, *, check_checkpoints: bool = True) -> Ledger
         reasons.append(f"shared chain: {chains[SHARED_CHAIN].reason}")
 
     registry = registered_chains(session)
-    missing: list[str] = []
-    for name, hashes in registry.items():
-        chains[name] = verify_chain(session, chain_id=name, check_checkpoints=check_checkpoints)
-        genesis = session.get(DecisionLedgerEntry, {"chain_id": name, "seq": 1})
-        if len(hashes) != 1:
-            missing.append(name)
-            reasons.append(f"chain {name!r} is recorded {len(hashes)} times in the shared chain")
-        elif genesis is None:
-            missing.append(name)
-            reasons.append(f"chain {name!r} is recorded in the shared chain but has no entries")
-        elif genesis.entry_hash != hashes[0]:
-            missing.append(name)
-            reasons.append(
-                f"chain {name!r} does not start with the genesis the shared chain recorded"
-            )
-        elif not chains[name].valid:
-            reasons.append(f"chain {name!r}: {chains[name].reason}")
-
     present: set[str] = set()
     for column in (
         DecisionLedgerEntry.chain_id,
@@ -593,10 +625,18 @@ def verify_ledger(session: Session, *, check_checkpoints: bool = True) -> Ledger
         LedgerCheckpoint.chain_id,
     ):
         present.update(session.scalars(select(column).distinct()))
-    unregistered = sorted(present - set(registry) - {SHARED_CHAIN})
-    for name in unregistered:
+    present.discard(SHARED_CHAIN)
+
+    missing: list[str] = []
+    unregistered: list[str] = []
+    for name in [*registry, *sorted(present - set(registry))]:
         chains[name] = verify_chain(session, chain_id=name, check_checkpoints=check_checkpoints)
-        reasons.append(f"chain {name!r} is not recorded in the shared chain")
+        problem = _registry_problem(session, name, registry)
+        if problem is not None:
+            (unregistered if problem[0] == "unregistered" else missing).append(name)
+            reasons.append(problem[1])
+        elif not chains[name].valid:
+            reasons.append(f"chain {name!r}: {chains[name].reason}")
 
     return LedgerVerifyResult(
         valid=not reasons,

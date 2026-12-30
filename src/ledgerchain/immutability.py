@@ -30,6 +30,8 @@ PG_INSTALL_SQL = [
       IF TG_OP = 'UPDATE' THEN
         IF NEW.payload = 'null'::jsonb AND OLD.payload <> 'null'::jsonb
            AND NEW.payload_salt IS NULL
+           -- ledgerchain's own entries are read by the verifier
+           AND OLD.event_type NOT IN ('genesis', 'checkpoint', 'redaction', 'chain')
            AND (NEW.chain_id, NEW.seq, NEW.hash_version, NEW.tenant_id, NEW.ts, NEW.event_type,
                 NEW.actor, NEW.subject_uri, NEW.payload_sha256, NEW.prev_hash, NEW.entry_hash)
                IS NOT DISTINCT FROM
@@ -100,6 +102,8 @@ SQLITE_INSTALL_SQL = [
       -- The one permitted update is a redaction: payload to JSON null, salt
       -- erased, every hashed column unchanged.
       NEW.payload = 'null' AND OLD.payload <> 'null' AND NEW.payload_salt IS NULL
+      -- ledgerchain's own entries are read by the verifier
+      AND OLD.event_type NOT IN ('genesis', 'checkpoint', 'redaction', 'chain')
       AND NEW.chain_id IS OLD.chain_id
       AND NEW.seq IS OLD.seq AND NEW.hash_version IS OLD.hash_version
       AND NEW.tenant_id IS OLD.tenant_id AND NEW.ts IS OLD.ts
@@ -250,8 +254,20 @@ def upgrade_schema(target: Connection | Engine) -> list[str]:
     dialect = target.dialect.name
     if dialect not in ("postgresql", "sqlite"):
         raise ValueError(f"no schema upgrade for dialect {dialect!r}")
+    if dialect == "sqlite":
+        # The sqlite3 driver runs DDL outside a transaction unless one is
+        # already open. Open one, so a failure leaves the schema as it was.
+        raw = target.connection.dbapi_connection
+        if raw is not None and not raw.in_transaction:
+            target.exec_driver_sql("BEGIN IMMEDIATE")
 
     tables = set(inspect(target).get_table_names())
+    leftover = sorted(t for t in tables if t in ("decision_ledger__old", "ledger_head__old"))
+    if leftover:
+        raise RuntimeError(
+            f"table {leftover[0]} is left from an upgrade that stopped half way: "
+            "restore the backup taken before it. Nothing was changed."
+        )
     if not {"decision_ledger", "ledger_head", "ledger_checkpoint"} <= tables:
         return []
 
@@ -270,6 +286,15 @@ def upgrade_schema(target: Connection | Engine) -> list[str]:
     if ledger_done and head_done and checkpoint_done:
         return []
 
+    # Every check comes before the first change.
+    for table in metadata.sorted_tables:
+        have = columns(table.name)
+        lacking = [c.name for c in table.columns if c.name not in have and c.name != "chain_id"]
+        if lacking:
+            raise RuntimeError(
+                f"{table.name} has no column {lacking[0]!r}: apply the earlier releases' "
+                "upgrade steps first (see CHANGELOG). Nothing was changed."
+            )
     if not checkpoint_done:
         scope = "chain_id, " if "chain_id" in columns("ledger_checkpoint") else ""
         for column in ("from_seq", "to_seq"):
@@ -369,12 +394,6 @@ def _sqlite_rebuild(conn: Connection, table: Table, old_columns: set[str]) -> No
     copy the rows across, giving ``chain_id`` the shared chain where the old
     table had no such column."""
     old = f"{table.name}__old"
-    missing = [c.name for c in table.columns if c.name not in old_columns and c.name != "chain_id"]
-    if missing:
-        raise RuntimeError(
-            f"{table.name} has no column {missing[0]!r}: apply the earlier releases' "
-            "upgrade steps first (see CHANGELOG)"
-        )
     for index in inspect(conn).get_indexes(table.name):
         conn.execute(text(f'DROP INDEX "{index["name"]}"'))
     conn.execute(text(f"ALTER TABLE {table.name} RENAME TO {old}"))

@@ -224,6 +224,30 @@ def test_rows_moved_from_another_chain_are_detected(db):
 
     result = verify_chain(db, chain_id="globex")
     assert result.valid is False and result.first_bad_seq == 1
+    assert "does not start with the genesis the shared chain recorded" in result.reason
+
+
+def test_rows_moved_from_another_chain_are_detected_when_the_record_is_forged_too(db):
+    """Even with the shared chain's record rewritten to match, the genesis
+    entry still names the chain it was written for."""
+    _append(db, "acme", i=1)
+    db.commit()
+    db.execute(
+        update(DecisionLedgerEntry)
+        .where(DecisionLedgerEntry.chain_id == "acme")
+        .values(chain_id="globex")
+    )
+    db.execute(update(LedgerHead).where(LedgerHead.chain_id == "acme").values(chain_id="globex"))
+    moved = db.get(DecisionLedgerEntry, ("globex", 1)).entry_hash
+    db.execute(
+        update(DecisionLedgerEntry)
+        .where(DecisionLedgerEntry.event_type == "chain")
+        .values(payload={"chain_id": "globex", "genesis_hash": moved})
+    )
+    db.commit()
+
+    result = verify_chain(db, chain_id="globex")
+    assert result.valid is False and result.first_bad_seq == 1
     assert "does not start with its own genesis" in result.reason
 
 
@@ -508,3 +532,111 @@ def test_cli_state_file_belongs_to_one_chain(url, tmp_path, capsys):
 
     with pytest.raises(SystemExit, match="belongs to chain 'acme'"):
         main(list(args))
+
+
+# -- failing closed --------------------------------------------------------
+
+
+def test_a_chain_name_that_does_not_exist_is_invalid(db, url, capsys):
+    seed(db, 1)
+    result = verify_chain(db, chain_id="typo")
+    assert result.valid is False
+    assert result.reason == "chain 'typo' is not recorded in the shared chain"
+
+    code, body = _run(capsys, "verify", "--database-url", url, "--chain-id", "acmee")
+    assert code == 1 and "not recorded" in body["reason"]
+
+
+def test_chain_id_too_long_for_an_anchor_key_is_refused(db):
+    with pytest.raises(ValueError, match="percent-encoded"):
+        _append(db, "é" * 200)  # 200 characters, 1200 bytes encoded
+    _append(db, "é" * 80)
+
+
+def test_ledgerchain_entries_cannot_be_redacted(db):
+    _append(db, "acme", i=1)
+    db.commit()
+    for chain_id, seq in (("acme", 1), ("", 1), ("", 2)):
+        with pytest.raises(ValueError, match="cannot be redacted"):
+            LedgerWriter.redact(
+                db, seq=seq, actor={}, tenant_id="acme", reason="x", chain_id=chain_id
+            )
+
+
+def test_triggers_refuse_redacting_ledgerchain_entries(immutable_db):
+    db = immutable_db
+    _append(db, "acme", pii="x")
+    db.commit()
+    for chain_id, seq in (("acme", 1), ("", 1), ("", 2)):
+        with pytest.raises(Exception, match="append-only"):
+            db.execute(
+                update(DecisionLedgerEntry)
+                .where(DecisionLedgerEntry.chain_id == chain_id, DecisionLedgerEntry.seq == seq)
+                .values(payload=None, payload_salt=None)
+            )
+            db.commit()
+        db.rollback()
+    LedgerWriter.redact(db, seq=2, actor={}, tenant_id="acme", reason="gdpr", chain_id="acme")
+    db.commit()
+    assert verify_ledger(db).valid
+
+
+def test_a_chain_record_erased_behind_a_forged_redaction_is_detected(db):
+    """Someone who can write rows could null a chain record and add a
+    redaction entry for it. The verifier does not accept that."""
+    from ledgerchain.writer import _append as raw_append
+
+    _append(db, "acme", i=1)
+    db.commit()
+    db.execute(
+        update(DecisionLedgerEntry)
+        .where(DecisionLedgerEntry.chain_id == "", DecisionLedgerEntry.seq == 2)
+        .values(payload=None, payload_salt=None)
+    )
+    raw_append(
+        db, event_type="redaction", payload={"seq": 2, "reason": "x"}, actor={}, tenant_id="acme"
+    )
+    db.commit()
+
+    result = verify_chain(db)
+    assert result.valid is False and result.first_bad_seq == 2
+    assert "ledgerchain's own entries cannot be redacted" in result.reason
+    assert verify_ledger(db).valid is False
+
+
+def test_all_chains_anchor_check_finds_a_chain_only_the_bucket_remembers(
+    tmp_path, monkeypatch, capsys
+):
+    s3 = FakeS3()
+    monkeypatch.setenv("LEDGER_ANCHOR_BUCKET", "b")
+    monkeypatch.setenv("LEDGER_ANCHOR_OBJECT_LOCK_MODE", "")
+    monkeypatch.setattr("ledgerchain.anchor.default_client", lambda cfg: s3)
+    monkeypatch.setattr("ledgerchain.cli.default_client", lambda cfg: s3)
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    engine = create_engine(url)
+    create_all(engine, immutable=False)
+    args = ("verify", "--database-url", url, "--all-chains", "--check-anchors")
+
+    with sessionmaker(bind=engine)() as session:
+        _append(session, "acme/eu", i=1)
+        session.commit()
+        cp = build_checkpoint(session, chain_id="acme/eu").checkpoint
+        assert anchor_checkpoint(session, cp).ok
+    code, body = _run(capsys, *args)
+    assert code == 0 and body["anchored_chains_not_in_ledger"] == []
+
+    # The chain, its checkpoint and its record are all removed, and the
+    # shared chain is rewound to before the record.
+    with engine.begin() as conn:
+        conn.execute(delete(DecisionLedgerEntry).where(DecisionLedgerEntry.chain_id == "acme/eu"))
+        conn.execute(delete(LedgerHead).where(LedgerHead.chain_id == "acme/eu"))
+        conn.execute(delete(LedgerCheckpoint))
+        conn.execute(delete(DecisionLedgerEntry).where(DecisionLedgerEntry.seq > 1))
+        genesis = conn.execute(select(DecisionLedgerEntry.entry_hash)).scalar_one()
+        conn.execute(update(LedgerHead).values(last_seq=1, last_hash=genesis))
+    engine.dispose()
+
+    assert _run(capsys, "verify", "--database-url", url, "--all-chains")[0] == 0  # nothing left
+    code, body = _run(capsys, *args)
+    assert code == 1 and body["anchors_valid"] is False
+    assert body["anchored_chains_not_in_ledger"] == ["acme/eu"]

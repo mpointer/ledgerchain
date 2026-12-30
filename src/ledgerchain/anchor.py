@@ -40,7 +40,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -189,6 +189,30 @@ def anchor_versions(
             "rewritten": rec["marker"] or len(versions) != 1,
         }
     return result
+
+
+def anchored_chains(config: AnchorConfig, client: ObjectStore) -> set[str]:
+    """Names of every named chain with an anchor in the bucket, including
+    anchors hidden behind a delete marker.
+
+    The bucket is the one place a database rewrite cannot reach, so this is
+    how a chain that was deleted whole, together with its record in the
+    shared chain, still shows up.
+    """
+    prefix = f"{config.prefix}chains/"
+    names: set[str] = set()
+    kwargs: dict[str, Any] = {"Bucket": config.bucket, "Prefix": prefix}
+    while True:
+        page = client.list_object_versions(**kwargs)
+        for item in [*page.get("Versions", []), *page.get("DeleteMarkers", [])]:
+            encoded, sep, name = item["Key"][len(prefix) :].partition("/")
+            if sep and _ANCHOR_NAME.fullmatch(name):
+                names.add(unquote(encoded))
+        if not page.get("IsTruncated"):
+            break
+        kwargs["KeyMarker"] = page.get("NextKeyMarker")
+        kwargs["VersionIdMarker"] = page.get("NextVersionIdMarker")
+    return names
 
 
 def parse_anchor_uri(uri: str) -> tuple[str, str]:

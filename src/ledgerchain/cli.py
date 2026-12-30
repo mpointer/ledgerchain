@@ -21,7 +21,14 @@ from typing import Any
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import Session, sessionmaker
 
-from .anchor import AnchorConfig, anchor_checkpoint, retry_failed_anchors, verify_anchors
+from .anchor import (
+    AnchorConfig,
+    anchor_checkpoint,
+    anchored_chains,
+    default_client,
+    retry_failed_anchors,
+    verify_anchors,
+)
 from .checkpoint import build_checkpoint
 from .immutability import create_all, upgrade_schema
 from .models import LedgerCheckpoint
@@ -174,6 +181,20 @@ def _verify_all_chains(args: argparse.Namespace) -> int:
                 body["chains"][name]["anchors"] = reports
                 body["chains"][name]["anchors_valid"] = ok
                 anchors_ok = anchors_ok and ok
+            # The database lists the chains above. The bucket may know of
+            # one whose every row, and its record, are gone.
+            config = AnchorConfig.from_env()
+            try:
+                if config.bucket is None:
+                    raise RuntimeError("LEDGER_ANCHOR_BUCKET not configured")
+                anchored = anchored_chains(config, default_client(config))
+                unknown = sorted(anchored - set(ledger.chains))
+                body["anchored_chains_not_in_ledger"] = unknown
+            except Exception as exc:  # noqa: BLE001 - report, never raise
+                unknown = []
+                anchors_ok = False
+                body["anchored_chains_error"] = f"{type(exc).__name__}: {exc}"
+            anchors_ok = anchors_ok and not unknown
             body["anchors_valid"] = anchors_ok
     finally:
         session.close()

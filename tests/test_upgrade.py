@@ -249,3 +249,65 @@ def test_cli_names_the_fix_on_a_legacy_schema(engines):
     for command in (["verify"], ["checkpoint"], ["anchor"]):
         with pytest.raises(SystemExit, match="ledgerchain upgrade-db"):
             main([*command, "--database-url", str(engine.url)])
+
+
+@pytest.mark.parametrize("fail_on", ["decision_ledger", "ledger_head"])
+def test_upgrade_that_fails_half_way_changes_nothing(engines, monkeypatch, fail_on):
+    """SQLite rebuilds two tables. A failure in either must leave the old
+    schema, its rows and its triggers, and a second run must finish."""
+    import ledgerchain.immutability as immutability
+
+    engine, scratch = engines
+    before = build_legacy(engine, scratch, triggers=True)
+    snapshot = _schema_and_counts(engine)
+    real_rebuild = immutability._sqlite_rebuild
+
+    def failing_rebuild(conn, table, old_columns):
+        real_rebuild(conn, table, old_columns)  # the table is rebuilt, then it fails
+        if table.name == fail_on:
+            raise OSError("disk full")
+
+    monkeypatch.setattr(immutability, "_sqlite_rebuild", failing_rebuild)
+    with pytest.raises(OSError, match="disk full"):
+        upgrade_schema(engine)
+    assert _schema_and_counts(engine) == snapshot
+    with engine.begin() as conn, pytest.raises(Exception, match="append-only"):
+        conn.execute(text("DELETE FROM decision_ledger"))
+
+    monkeypatch.undo()
+    assert upgrade_schema(engine)
+    assert_upgraded(engine, before, triggers=True)
+
+
+def _schema_and_counts(engine) -> tuple:
+    with engine.connect() as conn:
+        schema = conn.execute(
+            text("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+        ).all()
+        counts = [
+            conn.execute(text(f"SELECT count(*) FROM {t}")).scalar()
+            for t in ("decision_ledger", "ledger_head", "ledger_checkpoint")
+        ]
+    return schema, counts
+
+
+def test_upgrade_refuses_a_schema_older_than_it_knows_before_changing_anything(engines):
+    engine, _ = engines
+    with engine.begin() as conn:
+        create_legacy_schema(conn)
+        conn.execute(text("ALTER TABLE decision_ledger DROP COLUMN payload_salt"))
+    _install_legacy_triggers(engine)
+    snapshot = _schema_and_counts(engine)
+
+    with pytest.raises(RuntimeError, match="no column 'payload_salt'"):
+        upgrade_schema(engine)
+    assert _schema_and_counts(engine) == snapshot  # triggers included
+
+
+def test_upgrade_refuses_a_table_left_by_a_half_finished_upgrade(engines):
+    engine, scratch = engines
+    build_legacy(engine, scratch, triggers=False)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE decision_ledger__old (seq BIGINT)"))
+    with pytest.raises(RuntimeError, match="decision_ledger__old is left from an upgrade"):
+        upgrade_schema(engine)
