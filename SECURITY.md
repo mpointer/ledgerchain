@@ -10,7 +10,9 @@
 - The immutability triggers stop the application database role from
   updating or deleting ledger rows, including through application bugs.
   The one exception is a redaction, which erases a payload and must be
-  recorded by a `redaction` entry, or `verify_chain` fails. That entry
+  recorded by a `redaction` entry, or `verify_chain` fails. The entries
+  ledgerchain writes itself (`genesis`, `ledger.chain`, `checkpoint`, `redaction`)
+  cannot be redacted at all. That entry
   names the actor who asked. Deciding who may redact is the application's
   job. Only payload content can be erased: `actor`, `subject_uri`,
   `event_type`, `tenant_id` and the redaction reason are permanent, so keep
@@ -26,11 +28,25 @@
   the watermark entry's hash so a re-chained history is caught. It does
   not read earlier entries again, or anchors before the last verified one. A full
   verify is still needed on a schedule.
+- Named chains (`chain_id`) trade order for concurrency. Entries on
+  different chains have no provable order between them. Each chain's
+  creation and genesis hash are recorded in the shared chain, so
+  `verify_ledger` (`verify --all-chains`) detects a chain that was deleted
+  whole, swapped for a new one, or never recorded. `verify_chain` and a
+  plain `verify` check one chain and say nothing about the others. The
+  latest entries of a chain can be truncated without touching any other
+  chain; as on the shared chain, only an anchor or a watermark kept outside
+  the database catches that, so anchor every chain.
+  `verify --all-chains --check-anchors` also fails when the bucket holds
+  anchors for a chain the database no longer has.
+- The unique indexes on `ledger_checkpoint` stop two jobs from recording
+  the same range. Someone who can drop them can still insert a forked row,
+  which `verify_chain` reports.
 - Entries are not signed. The chain proves integrity and order, not
   authorship. Sign the payloads you care about before appending them.
 - Timestamps come from the application clock and are hashed as given. A
   hostile application clock can backdate an entry at write time; the chain
-  still fixes its order relative to every other entry.
+  still fixes its order relative to every other entry on the same chain.
 
 ## Supported versions
 

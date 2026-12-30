@@ -30,16 +30,19 @@ do is in [docs/why-ledgerchain.md](docs/why-ledgerchain.md).
 | A payload is edited in place | `payload_sha256` over RFC 8785 canonical JSON | `verify_chain` names the seq |
 | The actor or subject is rewritten | both are inside `entry_hash` (hash version 2) | `verify_chain` names the seq |
 | A payload is quietly deleted | the only permitted update is a redaction, which must be recorded | `verify_chain` names the seq |
-| A row is deleted or reordered | strictly contiguous `seq`, each `entry_hash` includes `str(seq)` | `verify_chain` names the seq after the gap |
+| A row is deleted or reordered | strictly contiguous `seq` within its chain, each `entry_hash` includes `str(seq)` | `verify_chain` names the seq after the gap |
+| A whole named chain is deleted, or swapped for a new one | its creation and genesis hash are recorded in the shared chain | `verify_ledger`, or `verify_chain` on that chain |
 | The head pointer is forged | `ledger_head` compared against the last recomputed hash | `verify_chain(head_valid=False)` |
 | A checkpoint row is rewritten | Merkle root recomputed over the entries it covers | `verify_chain` marks `root_valid=False` |
+| Two checkpoints cover the same range | unique indexes on each chain's `from_seq` and `to_seq` | the second insert fails; `verify_chain` also catches it if the indexes are dropped |
 | The app role updates or deletes | BEFORE UPDATE/DELETE triggers raise, except for a payload redaction (and, on checkpoints, the anchor status) | the write fails |
 | An anchor is overwritten or hidden in the bucket | verification lists object versions and reads the oldest | `verify_anchors` fails |
 | A superuser rewrites the whole chain consistently | checkpoint roots anchored under Object Lock | `verify_anchor` compares the live row to the anchored copy |
 
 What it does not do: sign entries (the chain proves integrity and order, not
-authorship; sign payloads before appending if you need that), or trust the
-clock (timestamps are hashed as given). See `SECURITY.md`.
+authorship; sign payloads before appending if you need that), trust the
+clock (timestamps are hashed as given), or order entries that sit on
+different [chains](#chains). See `SECURITY.md`.
 
 ## Quickstart
 
@@ -111,6 +114,54 @@ entry_hash     = sha256( RFC8785([ "ledgerchain/v2", prev_hash, payload_sha256, 
 - `event_type` is yours to define. Only `"genesis"` is reserved;
   `"checkpoint"` is what `build_checkpoint` writes.
 
+## Chains
+
+By default every entry goes on one shared chain. Each append locks that
+chain's head until the caller's transaction commits, so appends run one at
+a time across all tenants. That is the strongest record, one total order,
+and it is fine at back-office volumes.
+
+When one tenant's slow transaction must not hold up another's, give
+entries a chain of their own:
+
+```python
+LedgerWriter.append(session, ..., tenant_id="acme", chain_id="acme")
+```
+
+A named chain has its own `seq` starting at 1, its own head lock, and its
+own checkpoints and anchors. Appends to different chains do not wait for
+each other. `chain_id` is any string you choose, up to 255 characters; the
+tenant id is the usual choice. The shared chain is `chain_id=""`.
+
+What you give up, and what covers it:
+
+- **Order across chains.** Entries on different chains have no provable
+  order between them; only their timestamps relate them, and those are not
+  trusted. Keep events whose relative order matters on one chain.
+- **A chain can disappear without leaving a gap in another.** So the first
+  append to a new chain also writes a `ledger.chain` entry to the shared chain,
+  naming it and its genesis hash. `verify_ledger` checks every chain and
+  fails if a recorded chain is gone or starts with a different genesis, or
+  if a chain exists that was never recorded.
+- **Each chain's tail needs its own witness.** Truncating one chain's
+  latest entries touches no other chain. As with the shared chain, an
+  anchor or a `--state-file` watermark is what catches that, so checkpoint
+  and anchor every chain (`ledgerchain checkpoint --all-chains --anchor`).
+
+```python
+from ledgerchain import verify_chain, verify_ledger
+
+verify_chain(session)  # the shared chain only
+verify_chain(session, chain_id="acme")  # one named chain; an unknown name is invalid
+verify_ledger(session)  # every chain, and that none is missing or unrecorded
+```
+
+`redact`, `build_checkpoint` and `verify_anchors` take `chain_id` too, and
+`seq` always counts within a chain. The first append to a new chain takes
+the shared lock once, to write its record. A transaction that appends to
+several chains holds each one's lock until it commits: append to them in
+the same order everywhere, or two such transactions can deadlock.
+
 ## Erasing personal data
 
 Payloads are permanent unless redacted. When a data-subject request
@@ -165,13 +216,21 @@ with Session() as session:
     assert report.ok
 ```
 
-A checkpoint covers `(last_checkpoint.to_seq, head.last_seq]`, is chained to
-the previous checkpoint via `prev_checkpoint_root`, and is itself appended to
-the ledger. Anchoring writes
+A checkpoint covers `(last_checkpoint.to_seq, head.last_seq]` of one chain,
+is chained to that chain's previous checkpoint via `prev_checkpoint_root`,
+and is itself appended to the chain. Anchoring writes
 `{from_seq, to_seq, merkle_root, ts, prev_checkpoint_root}` to
 `s3://<bucket>/<prefix><from>-<to>.json` with Object Lock in COMPLIANCE mode
-by default. Run `retry_failed_anchors` from a periodic job; storage outages
-self-heal.
+by default. A named chain's anchors go under
+`<prefix>chains/<percent-encoded chain_id>/` and carry `chain_id` in the
+payload; pass `chain_id=` to `build_checkpoint`. Run `retry_failed_anchors`
+from a periodic job; storage outages self-heal.
+
+Two jobs cannot checkpoint the same range. On PostgreSQL the second waits
+for the head lock and then finds nothing new. On SQLite, which has no row
+lock, a unique index rejects the second row: that job is rolled back and
+returns `skipped_reason` (or raises `CheckpointConflictError` when called
+with `commit=False`).
 
 Configuration can also come from the environment via `AnchorConfig.from_env()`:
 `LEDGER_ANCHOR_BUCKET`, `LEDGER_ANCHOR_PREFIX`, `LEDGER_ANCHOR_ENDPOINT_URL`,
@@ -190,21 +249,30 @@ touches the network.
 
 ```
 ledgerchain init-db    --database-url postgresql://...   # tables + triggers
-ledgerchain verify     --database-url ... [--from-seq N --to-seq M] [--check-anchors]
-ledgerchain verify     --database-url ... --state-file PATH [--check-anchors]   # only what is new
-ledgerchain checkpoint --database-url ... [--anchor]
-ledgerchain anchor     --database-url ... [--limit 20]   # retry pending/failed
+ledgerchain upgrade-db --database-url ...                # schema of an earlier release -> this one
+ledgerchain verify     --database-url ... [--chain-id NAME] [--from-seq N --to-seq M] [--check-anchors]
+ledgerchain verify     --database-url ... [--chain-id NAME] --state-file PATH [--check-anchors]   # only what is new
+ledgerchain verify     --database-url ... --all-chains [--check-anchors]   # every chain, in full
+ledgerchain checkpoint --database-url ... [--chain-id NAME | --all-chains] [--anchor]
+ledgerchain anchor     --database-url ... [--limit 20]   # retry pending/failed, all chains
 ```
 
 `verify` prints JSON and exits 1 on any failure, so it drops into cron or
 CI. `--database-url` falls back to `LEDGER_DATABASE_URL`, then
 `DATABASE_URL`. `python -m ledgerchain` works too.
 
+Without `--chain-id`, `verify` and `checkpoint` work on the shared chain
+only. If you use named chains, a plain `verify` passing says nothing about
+them; its output lists them under `other_chains` as a reminder. Run
+`verify --all-chains` to check everything. With `--check-anchors` it also
+lists the bucket for anchors of chains the database no longer knows.
+
 ### Verifying only what is new
 
 A full verify reads every entry. For a frequent job, `--state-file` keeps a
 watermark, the seq and hash of the last entry that verified, and the next
-run starts right after it:
+run starts right after it. A state file belongs to one chain: use one file
+per `--chain-id`. `--all-chains` is always a full verify.
 
 ```
 $ ledgerchain verify --database-url ... --state-file /var/lib/audit/ledger.json
@@ -270,6 +338,19 @@ def upgrade():
 
 Table names are `decision_ledger`, `ledger_head`, `ledger_checkpoint`.
 
+Upgrading from 0.3 or 0.4 to 0.5 changes two primary keys, which
+autogenerate will not write for you. Call `upgrade_schema` from a
+migration, or run `ledgerchain upgrade-db`. Stop writers and take a backup
+first; see the 0.5.0 entry in `CHANGELOG.md`.
+
+```python
+from ledgerchain import upgrade_schema
+
+
+def upgrade():
+    upgrade_schema(op.get_bind())  # idempotent; reinstalls the triggers if they were there
+```
+
 Upgrading from 0.2.x adds two columns. Existing rows default to hash
 version 1, and neither statement fires row triggers. Then re-run
 `install_immutability`, which is idempotent, to replace the triggers:
@@ -304,8 +385,8 @@ every few minutes, or run the CLI from cron.
   eventually consistent on purpose; the chain is already tamper-evident
   without it.
 - Hashing cost is microseconds per entry. The head-row lock serializes
-  appends, which is fine at back-office determination volumes. Shard the
-  head per tenant if you ever need more.
+  appends to a chain, which is fine at back-office determination volumes.
+  If you need more, give each tenant its own [chain](#chains).
 
 ## Development
 

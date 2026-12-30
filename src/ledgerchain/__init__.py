@@ -18,16 +18,29 @@ from .anchor import (
     verify_anchors,
 )
 from .canonical import CanonicalizationError, canonicalize, sha256_hex
-from .checkpoint import CheckpointResult, build_checkpoint, merkle_root
-from .immutability import create_all, drop_immutability, install_immutability
+from .checkpoint import (
+    CheckpointConflictError,
+    CheckpointResult,
+    build_checkpoint,
+    merkle_root,
+)
+from .immutability import create_all, drop_immutability, install_immutability, upgrade_schema
 from .models import Base, DecisionLedgerEntry, LedgerCheckpoint, LedgerHead, metadata
-from .verify import VerifyResult, verify_chain
+from .verify import (
+    LedgerVerifyResult,
+    VerifyResult,
+    registered_chains,
+    verify_chain,
+    verify_ledger,
+)
 from .writer import (
+    CHAIN_EVENT_TYPE,
     CHECKPOINT_EVENT_TYPE,
     GENESIS_EVENT_TYPE,
     GENESIS_PREV_HASH,
     HASH_VERSION,
     REDACTION_EVENT_TYPE,
+    SHARED_CHAIN,
     LedgerWriter,
     compute_entry_hash,
     payload_digest,
@@ -40,16 +53,20 @@ __all__ = [
     "AnchorResult",
     "AnchorVerifyResult",
     "Base",
+    "CHAIN_EVENT_TYPE",
     "CHECKPOINT_EVENT_TYPE",
     "CanonicalizationError",
+    "CheckpointConflictError",
     "CheckpointResult",
     "DecisionLedgerEntry",
     "GENESIS_EVENT_TYPE",
     "GENESIS_PREV_HASH",
     "HASH_VERSION",
     "REDACTION_EVENT_TYPE",
+    "SHARED_CHAIN",
     "LedgerCheckpoint",
     "LedgerHead",
+    "LedgerVerifyResult",
     "LedgerWriter",
     "VerifyResult",
     "anchor_checkpoint",
@@ -63,10 +80,13 @@ __all__ = [
     "merkle_root",
     "payload_digest",
     "metadata",
+    "registered_chains",
     "retry_failed_anchors",
     "sha256_hex",
     "verify_anchor",
     "verify_anchors",
+    "upgrade_schema",
     "verify_chain",
+    "verify_ledger",
     "__version__",
 ]

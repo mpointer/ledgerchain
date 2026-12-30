@@ -42,7 +42,7 @@ def test_redacted_payload_is_gone_and_the_chain_still_verifies(immutable_db):
     record = _redact(immutable_db, target.seq)
 
     immutable_db.expire_all()
-    row = immutable_db.get(DecisionLedgerEntry, target.seq)
+    row = immutable_db.get(DecisionLedgerEntry, ("", target.seq))
     assert row.payload is None and row.payload_salt is None and row.to_dict()["redacted"]
     assert record.event_type == REDACTION_EVENT_TYPE and record.actor == DPO
     assert record.payload == {"seq": target.seq, "reason": "GDPR art. 17 request #42"}
@@ -131,7 +131,7 @@ def test_redacting_another_tenants_entry_is_refused(db):
     with pytest.raises(PermissionError, match="does not belong to tenant 'acme'"):
         LedgerWriter.redact(db, 2, actor=DPO, tenant_id="acme", reason="x")
     db.rollback()
-    assert db.get(DecisionLedgerEntry, 2).payload == {"pii": "x"}
+    assert db.get(DecisionLedgerEntry, ("", 2)).payload == {"pii": "x"}
 
 
 def test_a_redaction_record_from_another_tenant_does_not_count(db):
@@ -170,7 +170,7 @@ def test_redact_rereads_a_row_another_session_already_redacted(tmp_path):
     with Session() as setup:
         seq = seed(setup)[1].seq
     stale = Session()
-    cached = stale.get(DecisionLedgerEntry, seq)
+    cached = stale.get(DecisionLedgerEntry, ("", seq))
     assert cached.payload is not None
     with Session() as other:
         _redact(other, seq)

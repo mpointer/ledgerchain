@@ -16,9 +16,14 @@ from sqlalchemy.orm import Session
 from .checkpoint import merkle_root
 from .models import DecisionLedgerEntry, LedgerCheckpoint, LedgerHead
 from .writer import (
+    CHAIN_EVENT_TYPE,
     CHECKPOINT_EVENT_TYPE,
+    GENESIS_EVENT_TYPE,
     GENESIS_PREV_HASH,
     REDACTION_EVENT_TYPE,
+    RESERVED_EVENT_TYPES,
+    SHARED_CHAIN,
+    chain_subject_uri,
     compute_entry_hash,
     payload_digest,
 )
@@ -59,6 +64,7 @@ class VerifyResult:
     from_seq: int = 1
     last_seq: int = 0
     last_hash: str | None = None
+    chain_id: str = SHARED_CHAIN
 
     @property
     def checkpoints_valid(self) -> bool:
@@ -66,6 +72,7 @@ class VerifyResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "chain_id": self.chain_id,
             "valid": self.valid,
             "checked_entries": self.checked_entries,
             "first_bad_seq": self.first_bad_seq,
@@ -87,8 +94,20 @@ def verify_chain(
     to_seq: int | None = None,
     check_checkpoints: bool = True,
     pin: tuple[int, str] | None = None,
+    chain_id: str = SHARED_CHAIN,
+    _registry: dict[str, list[str]] | None = None,
 ) -> VerifyResult:
-    """Recompute every hash in ``[from_seq, to_seq]`` and compare to storage.
+    """Recompute every hash in ``[from_seq, to_seq]`` of one chain and
+    compare to storage.
+
+    ``chain_id`` picks the chain; the default is the shared chain. This
+    checks that chain only. :func:`verify_ledger` checks every chain and
+    that none is missing.
+
+    A named chain must be the one the shared chain recorded: a name with no
+    ``ledger.chain`` record there, no entries, or a different genesis is invalid,
+    so a mistyped name never passes. The record is read as stored; verify
+    the shared chain as well.
 
     Walks entries in ``seq`` order recomputing ``payload_sha256`` and
     ``entry_hash`` from the stored row content, checking each against the
@@ -121,13 +140,25 @@ def verify_chain(
         raise ValueError(
             f"pin must name an entry from from_seq - 1 to to_seq: seq={pin[0]} is outside the range"
         )
+    if chain_id != SHARED_CHAIN:
+        registry = _registry if _registry is not None else registered_chains(session, chain_id)
+        problem = _registry_problem(session, chain_id, registry)
+        if problem is not None:
+            return VerifyResult(
+                valid=False,
+                checked_entries=0,
+                first_bad_seq=1,
+                reason=problem[1],
+                from_seq=start_seq,
+                chain_id=chain_id,
+            )
     expected_prev = GENESIS_PREV_HASH
     # Versions never go backwards: rewriting a v2 row as v1 would drop actor
     # and subject_uri from the hash.
     min_version = 1
 
     if start_seq > 1:
-        anchor = session.get(DecisionLedgerEntry, start_seq - 1)
+        anchor = session.get(DecisionLedgerEntry, {"chain_id": chain_id, "seq": start_seq - 1})
         if anchor is None:
             return VerifyResult(
                 valid=False,
@@ -135,6 +166,7 @@ def verify_chain(
                 first_bad_seq=start_seq,
                 reason=f"no entry at seq={start_seq - 1} to anchor the range start",
                 from_seq=start_seq,
+                chain_id=chain_id,
             )
         if pin is not None and pin[0] == anchor.seq and anchor.entry_hash != pin[1]:
             return VerifyResult(
@@ -143,11 +175,14 @@ def verify_chain(
                 first_bad_seq=anchor.seq,
                 reason=_PIN_MISMATCH.format(seq=anchor.seq),
                 from_seq=start_seq,
+                chain_id=chain_id,
             )
         expected_prev = anchor.entry_hash
         min_version = anchor.hash_version
 
-    query = select(DecisionLedgerEntry).where(DecisionLedgerEntry.seq >= start_seq)
+    query = select(DecisionLedgerEntry).where(
+        DecisionLedgerEntry.chain_id == chain_id, DecisionLedgerEntry.seq >= start_seq
+    )
     if to_seq is not None:
         query = query.where(DecisionLedgerEntry.seq <= to_seq)
     query = query.order_by(DecisionLedgerEntry.seq.asc())
@@ -170,6 +205,7 @@ def verify_chain(
             from_seq=start_seq,
             last_seq=expected_seq - 1,
             last_hash=expected_prev if expected_seq > 1 else None,
+            chain_id=chain_id,
             **fields,
         )
 
@@ -185,6 +221,14 @@ def verify_chain(
                         "(row deleted or reordered)"
                     ),
                 )
+            if entry.seq == 1 and chain_id != SHARED_CHAIN and not _is_genesis_of(entry, chain_id):
+                # Every later entry hashes back to this one, so it is what
+                # ties these rows to this chain and no other.
+                return result(
+                    valid=False,
+                    first_bad_seq=1,
+                    reason=f"chain {chain_id!r} does not start with its own genesis entry",
+                )
             if entry.hash_version not in (1, 2) or entry.hash_version < min_version:
                 return result(
                     valid=False,
@@ -197,6 +241,17 @@ def verify_chain(
             # A redacted payload cannot be rehashed; entry_hash still covers
             # payload_sha256, and the redaction record is checked below.
             salt = entry.payload_salt if entry.hash_version >= 2 else None
+            if entry.payload is None and entry.event_type in RESERVED_EVENT_TYPES:
+                # The writer never redacts these, and the verifier reads
+                # them: a recorded redaction does not make this one valid.
+                return result(
+                    valid=False,
+                    first_bad_seq=entry.seq,
+                    reason=(
+                        f"payload of the {entry.event_type} entry at seq={entry.seq} was "
+                        "removed: ledgerchain's own entries cannot be redacted"
+                    ),
+                )
             if entry.payload is None:
                 redacted[entry.seq] = entry.tenant_id
             elif payload_digest(entry.payload, salt) != entry.payload_sha256:
@@ -254,7 +309,7 @@ def verify_chain(
             ),
         )
 
-    unexplained = _unexplained_redactions(session, redacted, explained, last_entry)
+    unexplained = _unexplained_redactions(session, chain_id, redacted, explained, last_entry)
     if unexplained is not None:
         return result(
             valid=False,
@@ -264,9 +319,14 @@ def verify_chain(
         )
 
     head_valid = True
-    head = session.execute(select(LedgerHead)).scalar_one_or_none()
+    head = session.execute(
+        select(LedgerHead).where(LedgerHead.chain_id == chain_id)
+    ).scalar_one_or_none()
     reached_current_head = head is not None and (to_seq is None or to_seq >= head.last_seq)
-    if reached_current_head and head is not None:
+    if head is None:
+        # Entries with no head row: the row was deleted.
+        head_valid = expected_seq == 1
+    elif reached_current_head:
         if expected_seq > 1:
             # The last entry walked, or, when nothing new was found, the
             # entry the range starts from.
@@ -293,7 +353,9 @@ def verify_chain(
             if e.payload is not None and isinstance(e.payload.get("from_seq"), int)
         ]
         checkpoints_start = min([start_seq, *covered])
-        checkpoints = _checkpoint_summaries(session, start_seq=checkpoints_start, to_seq=to_seq)
+        checkpoints = _checkpoint_summaries(
+            session, chain_id=chain_id, start_seq=checkpoints_start, to_seq=to_seq
+        )
 
     checkpoints_valid = all(cp["root_valid"] is not False for cp in checkpoints)
     if head_valid and not checkpoints_valid and reason is None:
@@ -301,7 +363,7 @@ def verify_chain(
         reason = f"checkpoint {bad['id']}: {bad['root_reason']}"
 
     if check_checkpoints and head_valid and checkpoints_valid:
-        mismatch = _checkpoint_entry_mismatch(session, checkpoint_entries)
+        mismatch = _checkpoint_entry_mismatch(session, chain_id, checkpoint_entries)
         if mismatch is not None:
             return result(
                 valid=False,
@@ -320,10 +382,38 @@ def verify_chain(
     )
 
 
+def _registry_problem(
+    session: Session, chain_id: str, registry: dict[str, list[str]]
+) -> tuple[str, str] | None:
+    """Why a named chain is not the one the shared chain recorded, as
+    ``(kind, reason)`` with kind ``unregistered`` or ``missing``."""
+    hashes = registry.get(chain_id)
+    if hashes is None:
+        return "unregistered", f"chain {chain_id!r} is not recorded in the shared chain"
+    if len(hashes) != 1:
+        return "missing", (
+            f"chain {chain_id!r} is recorded {len(hashes)} times in the shared chain"
+        )
+    genesis = session.get(DecisionLedgerEntry, {"chain_id": chain_id, "seq": 1})
+    if genesis is None:
+        return "missing", f"chain {chain_id!r} is recorded in the shared chain but has no entries"
+    if genesis.entry_hash != hashes[0]:
+        return "missing", (
+            f"chain {chain_id!r} does not start with the genesis the shared chain recorded"
+        )
+    return None
+
+
+def _is_genesis_of(entry: DecisionLedgerEntry, chain_id: str) -> bool:
+    return entry.event_type == GENESIS_EVENT_TYPE and entry.payload == {"chain_id": chain_id}
+
+
 def _checkpoint_summaries(
-    session: Session, *, start_seq: int, to_seq: int | None
+    session: Session, *, chain_id: str, start_seq: int, to_seq: int | None
 ) -> list[dict[str, Any]]:
-    query = select(LedgerCheckpoint).where(LedgerCheckpoint.to_seq >= start_seq)
+    query = select(LedgerCheckpoint).where(
+        LedgerCheckpoint.chain_id == chain_id, LedgerCheckpoint.to_seq >= start_seq
+    )
     if to_seq is not None:
         query = query.where(LedgerCheckpoint.from_seq <= to_seq)
     query = query.order_by(LedgerCheckpoint.from_seq.asc())
@@ -335,6 +425,7 @@ def _checkpoint_summaries(
             session.execute(
                 select(DecisionLedgerEntry.entry_hash)
                 .where(
+                    DecisionLedgerEntry.chain_id == chain_id,
                     DecisionLedgerEntry.seq >= cp.from_seq,
                     DecisionLedgerEntry.seq <= cp.to_seq,
                 )
@@ -362,7 +453,10 @@ def _checkpoint_summaries(
         if root_valid and prev is None and cp.from_seq > 1:
             before = (
                 session.execute(
-                    select(LedgerCheckpoint).where(LedgerCheckpoint.to_seq == cp.from_seq - 1)
+                    select(LedgerCheckpoint).where(
+                        LedgerCheckpoint.chain_id == chain_id,
+                        LedgerCheckpoint.to_seq == cp.from_seq - 1,
+                    )
                 )
                 .scalars()
                 .all()
@@ -399,7 +493,7 @@ _CHECKPOINT_FIELDS = ("from_seq", "to_seq", "merkle_root", "prev_checkpoint_root
 
 
 def _checkpoint_entry_mismatch(
-    session: Session, entries: list[DecisionLedgerEntry]
+    session: Session, chain_id: str, entries: list[DecisionLedgerEntry]
 ) -> tuple[int, str] | None:
     """Every checkpoint entry in the chain must have a row that agrees with it.
 
@@ -412,7 +506,7 @@ def _checkpoint_entry_mismatch(
             return entry.seq, f"checkpoint entry at seq={entry.seq} had its payload removed"
         cp_id = entry.payload.get("checkpoint_id")
         row = session.get(LedgerCheckpoint, cp_id) if isinstance(cp_id, int) else None
-        if row is None:
+        if row is None or row.chain_id != chain_id:
             return entry.seq, f"checkpoint entry at seq={entry.seq} has no checkpoint row {cp_id}"
         if any(getattr(row, f) != entry.payload.get(f) for f in _CHECKPOINT_FIELDS):
             return entry.seq, f"checkpoint {row.id} row disagrees with its entry at seq={entry.seq}"
@@ -428,6 +522,7 @@ def _note_redaction(explained: dict[tuple[int, str], int], record: DecisionLedge
 
 def _unexplained_redactions(
     session: Session,
+    chain_id: str,
     redacted: dict[int, str],
     explained: dict[tuple[int, str], int],
     last_entry: DecisionLedgerEntry | None,
@@ -446,6 +541,7 @@ def _unexplained_redactions(
     missing = unexplained(list(redacted))
     if missing and last_entry is not None:
         beyond = select(DecisionLedgerEntry).where(
+            DecisionLedgerEntry.chain_id == chain_id,
             DecisionLedgerEntry.seq > last_entry.seq,
             DecisionLedgerEntry.event_type == REDACTION_EVENT_TYPE,
         )
@@ -453,3 +549,108 @@ def _unexplained_redactions(
             _note_redaction(explained, record)
         missing = unexplained(missing)
     return missing[0] if missing else None
+
+
+@dataclass
+class LedgerVerifyResult:
+    """Outcome of :func:`verify_ledger`: every chain, and the set of chains.
+
+    ``chains`` maps each chain to its :class:`VerifyResult`, the shared
+    chain first. ``reason`` names the first thing that failed. ``missing``
+    lists chains the shared chain recorded that are gone or no longer start
+    with the genesis it recorded; ``unregistered`` lists chains found in the
+    tables that it never recorded.
+    """
+
+    valid: bool
+    chains: dict[str, VerifyResult]
+    reason: str | None = None
+    missing: list[str] = field(default_factory=list)
+    unregistered: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "reason": self.reason,
+            "missing": self.missing,
+            "unregistered": self.unregistered,
+            "chains": {name: result.to_dict() for name, result in self.chains.items()},
+        }
+
+
+def registered_chains(session: Session, chain_id: str | None = None) -> dict[str, list[str]]:
+    """Named chains the shared chain has recorded: ``{chain_id: [genesis
+    hashes]}``, in the order they were created. With ``chain_id``, only that
+    chain's record.
+
+    Read from the ``ledger.chain`` entries, which :func:`verify_chain` covers when
+    it walks the shared chain. More than one hash for a name means it was
+    recorded twice, which the writer never does.
+    """
+    found: dict[str, list[str]] = {}
+    query = select(DecisionLedgerEntry).where(
+        DecisionLedgerEntry.chain_id == SHARED_CHAIN,
+        DecisionLedgerEntry.event_type == CHAIN_EVENT_TYPE,
+    )
+    if chain_id is not None:
+        query = query.where(DecisionLedgerEntry.subject_uri == chain_subject_uri(chain_id))
+    for record in session.scalars(query.order_by(DecisionLedgerEntry.seq.asc())):
+        payload = record.payload or {}
+        name, genesis_hash = payload.get("chain_id"), payload.get("genesis_hash")
+        if (
+            isinstance(name, str)
+            and isinstance(genesis_hash, str)
+            and chain_id in (None, name)
+            and record.subject_uri == chain_subject_uri(name)
+        ):
+            found.setdefault(name, []).append(genesis_hash)
+    return found
+
+
+def verify_ledger(session: Session, *, check_checkpoints: bool = True) -> LedgerVerifyResult:
+    """Verify every chain in full, and that the set of chains is intact.
+
+    Runs :func:`verify_chain` on the shared chain and on every named chain
+    it recorded. A recorded chain must still exist and start with the
+    genesis hash that was recorded, so a chain deleted whole, or replaced by
+    a fresh one of the same name, fails. A chain found in the tables that
+    the shared chain never recorded fails too.
+
+    A ledger with no named chains has one entry in ``chains`` and the same
+    verdict as ``verify_chain(session)``.
+    """
+    chains = {SHARED_CHAIN: verify_chain(session, check_checkpoints=check_checkpoints)}
+    reasons: list[str] = []
+    if not chains[SHARED_CHAIN].valid:
+        reasons.append(f"shared chain: {chains[SHARED_CHAIN].reason}")
+
+    registry = registered_chains(session)
+    present: set[str] = set()
+    for column in (
+        DecisionLedgerEntry.chain_id,
+        LedgerHead.chain_id,
+        LedgerCheckpoint.chain_id,
+    ):
+        present.update(session.scalars(select(column).distinct()))
+    present.discard(SHARED_CHAIN)
+
+    missing: list[str] = []
+    unregistered: list[str] = []
+    for name in [*registry, *sorted(present - set(registry))]:
+        chains[name] = verify_chain(
+            session, chain_id=name, check_checkpoints=check_checkpoints, _registry=registry
+        )
+        problem = _registry_problem(session, name, registry)
+        if problem is not None:
+            (unregistered if problem[0] == "unregistered" else missing).append(name)
+            reasons.append(problem[1])
+        elif not chains[name].valid:
+            reasons.append(f"chain {name!r}: {chains[name].reason}")
+
+    return LedgerVerifyResult(
+        valid=not reasons,
+        chains=chains,
+        reason=reasons[0] if reasons else None,
+        missing=missing,
+        unregistered=unregistered,
+    )

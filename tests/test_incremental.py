@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from conftest import seed
+from conftest import drop_checkpoint_indexes, seed
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -76,7 +76,7 @@ def test_resume_with_nothing_new_is_valid_and_keeps_the_watermark(db):
 def test_resume_with_nothing_new_still_catches_a_forged_head(db):
     seed(db, 3)
     mark = verify_chain(db)
-    _set(db, LedgerHead, LedgerHead.id.is_(True), last_hash="f" * 64)
+    _set(db, LedgerHead, LedgerHead.chain_id == "", last_hash="f" * 64)
 
     result = _resume(db, mark)
     assert result.valid is False and result.head_valid is False
@@ -88,7 +88,7 @@ def test_rewritten_history_behind_the_watermark_is_detected(db):
     seed(db, 3)
     mark = verify_chain(db)
     _set(db, DecisionLedgerEntry, DecisionLedgerEntry.seq == mark.last_seq, entry_hash="e" * 64)
-    _set(db, LedgerHead, LedgerHead.id.is_(True), last_hash="e" * 64)
+    _set(db, LedgerHead, LedgerHead.chain_id == "", last_hash="e" * 64)
 
     assert verify_chain(db, from_seq=mark.last_seq + 1).valid is True  # blind without the pin
 
@@ -105,7 +105,7 @@ def test_ledger_truncated_below_the_watermark_is_detected(db):
     keep = entries[1]
     db.execute(DecisionLedgerEntry.__table__.delete().where(DecisionLedgerEntry.seq > keep.seq))
     db.commit()
-    _set(db, LedgerHead, LedgerHead.id.is_(True), last_seq=keep.seq, last_hash=keep.entry_hash)
+    _set(db, LedgerHead, LedgerHead.chain_id == "", last_seq=keep.seq, last_hash=keep.entry_hash)
 
     assert verify_chain(db).valid is True  # a full verify cannot know entries are gone
     result = _resume(db, mark)
@@ -140,7 +140,7 @@ def test_truncation_is_detected_when_the_range_reaches_back_behind_the_pin(db):
     keep = entries[1]
     db.execute(DecisionLedgerEntry.__table__.delete().where(DecisionLedgerEntry.seq > keep.seq))
     db.commit()
-    _set(db, LedgerHead, LedgerHead.id.is_(True), last_seq=keep.seq, last_hash=keep.entry_hash)
+    _set(db, LedgerHead, LedgerHead.chain_id == "", last_seq=keep.seq, last_hash=keep.entry_hash)
 
     result = verify_chain(db, from_seq=2, pin=(mark.last_seq, mark.last_hash))
     assert result.valid is False and "truncated" in result.reason
@@ -207,6 +207,7 @@ def test_second_checkpoint_row_starting_at_seq_one_is_detected(db):
     """Two rows that both start at seq 1 are a fork, not a first checkpoint."""
     seed(db, 2)
     first = build_checkpoint(db).checkpoint
+    drop_checkpoint_indexes(db)  # what someone with DDL rights would do first
     fork = LedgerCheckpoint(
         from_seq=1, to_seq=first.to_seq, merkle_root=first.merkle_root, anchor_status="pending"
     )
@@ -224,6 +225,7 @@ def test_forked_predecessor_outside_the_range_is_detected(db):
     mark = verify_chain(db)
     seed(db, 2)
     build_checkpoint(db)
+    drop_checkpoint_indexes(db)
     db.add(
         LedgerCheckpoint(
             from_seq=1, to_seq=first.to_seq, merkle_root=first.merkle_root, anchor_status="pending"

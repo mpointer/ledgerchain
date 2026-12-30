@@ -4,7 +4,7 @@ import json
 from collections.abc import Iterator
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -61,6 +61,14 @@ def seed(db: Session, n: int = 5, *, event_type: str = "hitl.approval") -> list:
         )
     db.commit()
     return entries
+
+
+def drop_checkpoint_indexes(db: Session) -> None:
+    """Remove the unique indexes that stop forked checkpoint rows, as someone
+    with DDL rights could. The verifier must catch a fork without them."""
+    for name in ("uq_ledger_checkpoint_chain_from", "uq_ledger_checkpoint_chain_to"):
+        db.execute(text(f"DROP INDEX {name}"))
+    db.commit()
 
 
 def make_checkpoint_row(db: Session, **overrides) -> LedgerCheckpoint:
