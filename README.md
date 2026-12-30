@@ -228,10 +228,11 @@ thing a resumed run trusts that the database cannot rewrite.
 With `--check-anchors`, the file also records how far anchors have been
 read back and matched (`anchors_through`). A checkpoint that had no anchor
 yet when the watermark passed it is checked again on every run until its
-anchor verifies, and its row is checked against the entries again first.
-A late or forged anchor is not missed. Each such run re-reads the entry
-hashes from the first checkpoint still owed an anchor, so keep anchoring
-healthy: `anchors` in the output shows which ones are `unanchored`.
+anchor verifies. Such a run walks the chain again from that checkpoint's
+first entry, so the row is checked against rehashed entries before it is
+compared with the anchor, and a late or forged anchor is not missed. That
+makes the run as long as the backlog of unanchored checkpoints, so keep
+anchoring healthy: `anchors` in the output shows which are `unanchored`.
 
 A resumed run does not read entries before the watermark again. A payload
 edited or nulled there, with its `entry_hash` left alone, goes unseen until
@@ -243,7 +244,7 @@ In the library, the same thing is two arguments and two result fields:
 
 ```python
 first = verify_chain(session)  # store first.last_seq and first.last_hash outside the database
-later = verify_chain(session, from_seq=first.last_seq + 1, expect_prev_hash=first.last_hash)
+later = verify_chain(session, from_seq=first.last_seq + 1, pin=(first.last_seq, first.last_hash))
 ```
 
 ## Fitting it into an existing app

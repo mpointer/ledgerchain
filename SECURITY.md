@@ -22,7 +22,7 @@
   it. Anchoring is eventually consistent by design, so the window between a
   checkpoint and its anchor is not covered.
 - Incremental verification (`verify --state-file`, or `verify_chain` with
-  `expect_prev_hash`) checks only entries after its watermark, and pins
+  `pin`) checks only entries after its watermark, and pins
   the watermark entry's hash so a re-chained history is caught. It does
   not read earlier entries again, or anchors that already verified. A full
   verify is still needed on a schedule.

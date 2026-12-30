@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from .anchor import AnchorConfig, anchor_checkpoint, retry_failed_anchors, verify_anchors
@@ -127,23 +127,30 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise SystemExit("--state-file chooses the range itself: drop --from-seq and --to-seq")
     watermark = read_watermark(state_file) if state_file is not None else None
     from_seq: int | None = args.from_seq
-    if watermark is not None:
-        from_seq = watermark.seq + 1
     anchors_through = watermark.anchors_through if watermark is not None else 0
 
     engine, session = _session(resolve_database_url(args.database_url))
     try:
+        if watermark is not None:
+            from_seq = watermark.seq + 1
+            if args.check_anchors:
+                # A checkpoint whose anchor has not verified yet stays in
+                # scope, however far behind the watermark it is. The chain is
+                # walked again from its first entry, so the row is compared
+                # with an anchor only after it is checked against entries
+                # that are themselves rehashed and lead to the watermark.
+                owed = session.execute(
+                    select(func.min(LedgerCheckpoint.from_seq)).where(
+                        LedgerCheckpoint.to_seq > anchors_through
+                    )
+                ).scalar_one_or_none()
+                if owed is not None:
+                    from_seq = min(from_seq, owed)
         result = verify_chain(
             session,
             from_seq=from_seq,
             to_seq=args.to_seq,
-            expect_prev_hash=watermark.entry_hash if watermark is not None else None,
-            # A checkpoint whose anchor has not verified yet stays in scope,
-            # however far behind the watermark it is: the row is checked
-            # against the entries again before it is compared with an anchor.
-            checkpoints_from=(
-                anchors_through + 1 if state_file is not None and args.check_anchors else None
-            ),
+            pin=(watermark.seq, watermark.entry_hash) if watermark is not None else None,
         )
         body = result.to_dict()
         anchors_ok = True
@@ -151,6 +158,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
             # The listed checkpoints can start before the range: one whose
             # entry is in range is checked even if its entries are not.
             anchors_from = min([result.from_seq, *(s["from_seq"] for s in result.checkpoints)])
+            if state_file is not None:
+                # The bucket is listed from the saved bound whatever rows the
+                # database still has: an anchor whose row is gone must fail.
+                anchors_from = min(anchors_from, anchors_through + 1)
             rows = [session.get(LedgerCheckpoint, s["id"]) for s in result.checkpoints]
             checked = [cp for cp in rows if cp is not None]
             anchors_ok, anchor_reports = verify_anchors(

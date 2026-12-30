@@ -7,7 +7,6 @@ valid" can never drift apart.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,6 +21,11 @@ from .writer import (
     REDACTION_EVENT_TYPE,
     compute_entry_hash,
     payload_digest,
+)
+
+_PIN_MISMATCH = (
+    "entry at seq={seq} does not have the hash recorded by the earlier verify: "
+    "history was rewritten"
 )
 
 
@@ -40,7 +44,7 @@ class VerifyResult:
 
     ``from_seq`` is where the walk started. ``last_seq`` and ``last_hash``
     are the last entry that checked out: on a valid run, the watermark to
-    hand back as ``from_seq=last_seq + 1, expect_prev_hash=last_hash`` next
+    hand back as ``from_seq=last_seq + 1, pin=(last_seq, last_hash)`` next
     time. An empty ledger has ``last_seq=0`` and no ``last_hash``. Entries
     before ``from_seq`` were not read.
     """
@@ -82,8 +86,7 @@ def verify_chain(
     from_seq: int | None = None,
     to_seq: int | None = None,
     check_checkpoints: bool = True,
-    expect_prev_hash: str | None = None,
-    checkpoints_from: int | None = None,
+    pin: tuple[int, str] | None = None,
 ) -> VerifyResult:
     """Recompute every hash in ``[from_seq, to_seq]`` and compare to storage.
 
@@ -103,23 +106,21 @@ def verify_chain(
     it, so deleting or editing checkpoint rows is caught.
 
     A range that starts after seq 1 trusts the row at ``from_seq - 1`` as it
-    is stored now. Pass ``expect_prev_hash``, the ``last_hash`` of an earlier
-    valid result kept outside the database, to pin that row: if its hash
-    has changed, or the row is gone, the result is invalid. That makes
-    verifying only what is new safe against history that was rewritten and
-    re-chained behind the starting point. It does not re-read entries before
-    ``from_seq``, so an edit there that leaves ``entry_hash`` alone needs a
-    full verify to find.
-
-    ``checkpoints_from`` widens the checkpoint check, and only that, to every
-    checkpoint ending at or after that seq, even behind ``from_seq``: its
-    root is recomputed, it must chain, and its row must agree with its
-    ledger entry. Use it before trusting such a row for anything else, such
-    as comparing it with an anchor that arrived late.
+    is stored now. Pass ``pin=(seq, entry_hash)``, the ``last_seq`` and
+    ``last_hash`` of an earlier valid result kept outside the database, to
+    hold the chain to it: if the entry at that seq has a different hash, or
+    is gone, the result is invalid. That makes verifying only what is new
+    safe against history that was rewritten and re-chained behind the
+    starting point. The pinned entry is usually ``from_seq - 1``; it may be
+    later, when the range reaches back behind it. It does not re-read
+    entries before ``from_seq``, so an edit there that leaves ``entry_hash``
+    alone needs a full verify to find.
     """
     start_seq = 1 if from_seq is None or from_seq <= 1 else from_seq
-    if expect_prev_hash is not None and start_seq == 1:
-        raise ValueError("expect_prev_hash needs from_seq > 1: it pins the entry at from_seq - 1")
+    if pin is not None and not (max(start_seq - 1, 1) <= pin[0] <= (to_seq or pin[0])):
+        raise ValueError(
+            f"pin must name an entry from from_seq - 1 to to_seq: seq={pin[0]} is outside the range"
+        )
     expected_prev = GENESIS_PREV_HASH
     # Versions never go backwards: rewriting a v2 row as v1 would drop actor
     # and subject_uri from the hash.
@@ -135,15 +136,12 @@ def verify_chain(
                 reason=f"no entry at seq={start_seq - 1} to anchor the range start",
                 from_seq=start_seq,
             )
-        if expect_prev_hash is not None and anchor.entry_hash != expect_prev_hash:
+        if pin is not None and pin[0] == anchor.seq and anchor.entry_hash != pin[1]:
             return VerifyResult(
                 valid=False,
                 checked_entries=0,
                 first_bad_seq=anchor.seq,
-                reason=(
-                    f"entry at seq={anchor.seq} does not have the hash recorded by the "
-                    "earlier verify: history was rewritten"
-                ),
+                reason=_PIN_MISMATCH.format(seq=anchor.seq),
                 from_seq=start_seq,
             )
         expected_prev = anchor.entry_hash
@@ -230,6 +228,12 @@ def verify_chain(
                     first_bad_seq=entry.seq,
                     reason="entry_hash does not match recomputed hash: row was tampered",
                 )
+            if pin is not None and pin[0] == entry.seq and entry.entry_hash != pin[1]:
+                return result(
+                    valid=False,
+                    first_bad_seq=entry.seq,
+                    reason=_PIN_MISMATCH.format(seq=entry.seq),
+                )
             expected_prev = entry.entry_hash
             expected_seq += 1
             last_entry = entry
@@ -239,6 +243,16 @@ def verify_chain(
                 _note_redaction(explained, entry)
     finally:
         entries.close()
+
+    if pin is not None and pin[0] >= expected_seq:
+        return result(
+            valid=False,
+            first_bad_seq=expected_seq,
+            reason=(
+                f"no entry at seq={pin[0]}, which the earlier verify recorded: "
+                "the ledger was truncated"
+            ),
+        )
 
     unexplained = _unexplained_redactions(session, redacted, explained, last_entry)
     if unexplained is not None:
@@ -278,8 +292,6 @@ def verify_chain(
             for e in checkpoint_entries
             if e.payload is not None and isinstance(e.payload.get("from_seq"), int)
         ]
-        if checkpoints_from is not None:
-            covered.append(max(checkpoints_from, 1))
         checkpoints_start = min([start_seq, *covered])
         checkpoints = _checkpoint_summaries(session, start_seq=checkpoints_start, to_seq=to_seq)
 
@@ -289,21 +301,7 @@ def verify_chain(
         reason = f"checkpoint {bad['id']}: {bad['root_reason']}"
 
     if check_checkpoints and head_valid and checkpoints_valid:
-        earlier: Sequence[DecisionLedgerEntry] = []
-        if checkpoints_from is not None and checkpoints_start < start_seq:
-            # Checkpoint entries behind the range were not walked. Their
-            # hashes are trusted as everything behind the range is; their
-            # rows must still agree with them.
-            earlier = session.scalars(
-                select(DecisionLedgerEntry)
-                .where(
-                    DecisionLedgerEntry.event_type == CHECKPOINT_EVENT_TYPE,
-                    DecisionLedgerEntry.seq > checkpoints_start,
-                    DecisionLedgerEntry.seq < start_seq,
-                )
-                .order_by(DecisionLedgerEntry.seq.asc())
-            ).all()
-        mismatch = _checkpoint_entry_mismatch(session, [*earlier, *checkpoint_entries])
+        mismatch = _checkpoint_entry_mismatch(session, checkpoint_entries)
         if mismatch is not None:
             return result(
                 valid=False,

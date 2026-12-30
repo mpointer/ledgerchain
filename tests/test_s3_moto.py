@@ -202,8 +202,8 @@ def test_resumed_runs_recheck_a_checkpoint_until_its_anchor_verifies(
     assert code == 0 and body["anchors"][0]["unanchored"] is True
     assert saved["seq"] == 4 and saved["anchors_through"] == 0  # entries done, anchor owed
 
-    code, body, saved = run()  # nothing new, still owed
-    assert code == 0 and body["checked_entries"] == 0
+    code, body, saved = run()  # nothing new, still owed: walked again from its start
+    assert code == 0 and body["from_seq"] == 1 and body["checked_entries"] == 4
     assert [r["range"] for r in body["anchors"]] == [cp_range]
     assert saved["anchors_through"] == 0
 
@@ -313,4 +313,46 @@ def test_owed_anchor_is_not_settled_for_a_row_that_no_longer_matches_the_entries
     assert main(args) == 1
     body = json.loads(capsys.readouterr().out)
     assert body["valid"] is False and body["anchors_valid"] is True
+    assert state.read_text() == before
+
+
+def test_anchor_whose_owed_checkpoint_row_was_deleted_fails(tmp_path, s3, monkeypatch, capsys):
+    """Behind the watermark, an anchored checkpoint's row is deleted and its
+    entry relabelled, so the database shows nothing owed. The bucket still
+    holds the anchor, and the saved bound still reaches it."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from ledgerchain.models import DecisionLedgerEntry, LedgerCheckpoint
+
+    url = f"sqlite:///{tmp_path / 'cli.db'}"
+    state = tmp_path / "verify.json"
+    engine = create_engine(url)
+    create_all(engine, immutable=False)
+    Session = sessionmaker(bind=engine)
+    with Session() as db:
+        seed(db, 2)
+        build_checkpoint(db)  # pending
+    monkeypatch.setenv("LEDGER_ANCHOR_BUCKET", BUCKET)
+    args = ["verify", "--database-url", url, "--check-anchors", "--state-file", str(state)]
+    assert main(args) == 0
+    capsys.readouterr()
+    before = state.read_text()
+
+    with Session() as db:
+        cp = db.query(LedgerCheckpoint).one()
+        assert anchor_checkpoint(db, cp, config=CONFIG).ok
+        db.execute(LedgerCheckpoint.__table__.delete())
+        db.execute(
+            DecisionLedgerEntry.__table__.update()
+            .where(DecisionLedgerEntry.event_type == "checkpoint")
+            .values(event_type="note")
+        )
+        db.commit()
+    engine.dispose()
+
+    assert main(args) == 1
+    body = json.loads(capsys.readouterr().out)
+    assert body["anchors_valid"] is False
+    assert body["anchors"][0]["error"] == "anchor has no checkpoint row with this range"
     assert state.read_text() == before

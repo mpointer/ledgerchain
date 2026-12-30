@@ -13,14 +13,13 @@ All notable changes to this project are documented here. The format follows
   run leaves the file as it was, and an unreadable file is an error.
   `--state-file` cannot be combined with `--from-seq` or `--to-seq`.
   With `--check-anchors` the file also records how far anchors have
-  verified, and a checkpoint with no anchor yet is checked again on each
-  run until it has one.
-- `verify_chain(..., expect_prev_hash=)` pins the entry at `from_seq - 1`
-  to a hash held outside the database. The result is invalid if that entry
-  was rewritten. Without it, a partial range trusts that row as stored.
-- `verify_chain(..., checkpoints_from=)` widens the checkpoint check to
-  checkpoints behind `from_seq`. `--state-file --check-anchors` uses it for
-  checkpoints still owed an anchor.
+  verified. A checkpoint with no anchor yet is checked again on each run
+  until it has one, and that run walks the chain again from the
+  checkpoint's first entry.
+- `verify_chain(..., pin=(seq, entry_hash))` holds the chain to a hash
+  kept outside the database. The result is invalid if the entry at that
+  seq was rewritten or is gone. Without it, a partial range trusts the row
+  at `from_seq - 1` as stored.
 - `VerifyResult` has `from_seq`, `last_seq` and `last_hash`, also in
   `to_dict()` and the CLI output: the range that was checked, and the
   watermark for the next run.
