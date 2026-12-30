@@ -5,6 +5,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
+Incremental verification. No schema change. Read Upgrading if you run
+`verify` with `--from-seq`.
+
+### Upgrading
+
+- Partial-range verifies check more checkpoints (see Changed). A
+  `--from-seq` run that passed on 0.3 can fail on 0.4 if checkpoint rows
+  were already inconsistent. Run a full `ledgerchain verify` first; if that
+  passes, partial ranges pass too.
+- `VerifyResult.to_dict()` and the CLI output have three new keys:
+  `from_seq`, `last_seq` and `last_hash`.
+
 ### Added
 
 - Incremental verification. `ledgerchain verify --state-file PATH` verifies
