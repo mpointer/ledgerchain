@@ -678,3 +678,17 @@ def test_a_chain_record_under_another_chains_uri_is_not_counted(db):
     db.commit()
     assert registered_chains(db) == {}
     assert registered_chains(db, "ghost") == {} and registered_chains(db, "other") == {}
+
+
+def test_cli_verify_lists_recorded_chains_even_when_their_head_rows_are_gone(url, capsys):
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        conn.execute(delete(LedgerHead).where(LedgerHead.chain_id == "globex"))
+    engine.dispose()
+
+    code, body = _run(capsys, "verify", "--database-url", url)
+    assert body["other_chains"] == ["acme", "globex"]
+    assert body["other_chains_mismatch"] == {
+        "recorded_without_head": ["globex"],
+        "head_without_record": [],
+    }

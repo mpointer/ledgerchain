@@ -255,9 +255,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if chain_id == "":
             # Say what was not checked: a run on the shared chain reads
             # nothing of the chains it recorded.
-            body["other_chains"] = sorted(
+            # The records in the shared chain are the list to trust; head rows
+            # are not hash-chained. Show both, and where they disagree.
+            recorded = set(registered_chains(session))
+            heads = set(
                 session.scalars(select(LedgerHead.chain_id).where(LedgerHead.chain_id != ""))
             )
+            body["other_chains"] = sorted(recorded | heads)
+            if recorded != heads:
+                body["other_chains_mismatch"] = {
+                    "recorded_without_head": sorted(recorded - heads),
+                    "head_without_record": sorted(heads - recorded),
+                }
         anchors_ok = True
         if args.check_anchors:
             # The listed checkpoints can start before the range: one whose
