@@ -35,7 +35,7 @@ CHECKPOINT_EVENT_TYPE = "checkpoint"
 REDACTION_EVENT_TYPE = "redaction"
 """Reserved for entries written by :meth:`LedgerWriter.redact`."""
 
-CHAIN_EVENT_TYPE = "chain"
+CHAIN_EVENT_TYPE = "ledger.chain"
 """Reserved. Written to the shared chain when a named chain is created."""
 
 RESERVED_EVENT_TYPES = (
@@ -151,7 +151,7 @@ class LedgerWriter:
         their own ``seq`` and head lock: appends to different chains do not
         wait for each other. The price is order: entries on different
         chains have no provable order between them. The first append to a
-        new chain also writes a ``chain`` entry to the shared chain, so a
+        new chain also writes a ``ledger.chain`` entry to the shared chain, so a
         chain cannot be deleted whole without leaving a record; that one
         append does take the shared lock.
 
@@ -160,7 +160,7 @@ class LedgerWriter:
         everywhere, or two such transactions can deadlock.
 
         ``event_type`` is caller-defined, except ``"genesis"``,
-        ``"checkpoint"``, ``"redaction"`` and ``"chain"``, which are
+        ``"checkpoint"``, ``"redaction"`` and ``"ledger.chain"``, which are
         reserved: the
         verifier trusts those entries as records of what ledgerchain did.
         ``payload`` and ``actor`` must be JSON-serializable per
@@ -398,7 +398,7 @@ def _create_chain(session: Session, *, chain_id: str, tenant_id: str) -> LedgerH
     transaction that already holds the shared lock can therefore create a
     chain without deadlocking against another creator of the same chain.
 
-    The ``chain`` entry names the new chain and its genesis hash. It is the
+    The ``ledger.chain`` entry names the new chain and its genesis hash. It is the
     registry a full verify reads: a chain that was deleted whole, or
     swapped for a fresh one, no longer matches it.
     """

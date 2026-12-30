@@ -103,7 +103,7 @@ def verify_chain(
     that none is missing.
 
     A named chain must be the one the shared chain recorded: a name with no
-    ``chain`` record there, no entries, or a different genesis is invalid,
+    ``ledger.chain`` record there, no entries, or a different genesis is invalid,
     so a mistyped name never passes. The record is read as stored; verify
     the shared chain as well.
 
@@ -579,7 +579,7 @@ def registered_chains(session: Session) -> dict[str, list[str]]:
     """Named chains the shared chain has recorded: ``{chain_id: [genesis
     hashes]}``, in the order they were created.
 
-    Read from the ``chain`` entries, which :func:`verify_chain` covers when
+    Read from the ``ledger.chain`` entries, which :func:`verify_chain` covers when
     it walks the shared chain. More than one hash for a name means it was
     recorded twice, which the writer never does.
     """

@@ -74,7 +74,7 @@ def test_creating_a_chain_is_recorded_in_the_shared_chain(db):
     _append(db, "acme", i=2)
     db.commit()
 
-    assert _events(db) == [(1, "genesis"), (2, "chain")]  # recorded once
+    assert _events(db) == [(1, "genesis"), (2, "ledger.chain")]  # recorded once
     record = db.get(DecisionLedgerEntry, ("", 2))
     genesis = db.get(DecisionLedgerEntry, ("acme", 1))
     assert record.payload == {"chain_id": "acme", "genesis_hash": genesis.entry_hash}
@@ -87,13 +87,13 @@ def test_a_new_chain_on_an_existing_shared_chain_appends_to_it(db):
     seed(db, 2)
     _append(db, "acme", i=1)
     db.commit()
-    assert _events(db)[-1] == (4, "chain")
+    assert _events(db)[-1] == (4, "ledger.chain")
     assert verify_ledger(db).valid
 
 
 def test_chain_is_a_reserved_event_type(db):
     with pytest.raises(ValueError, match="reserved"):
-        LedgerWriter.append(db, event_type="chain", payload={}, actor={}, tenant_id="t")
+        LedgerWriter.append(db, event_type="ledger.chain", payload={}, actor={}, tenant_id="t")
 
 
 def test_chain_id_must_fit_the_column(db):
@@ -166,7 +166,7 @@ def test_replacing_a_chain_with_a_fresh_one_is_detected(db):
     db.commit()
     db.execute(delete(DecisionLedgerEntry).where(DecisionLedgerEntry.chain_id == "acme"))
     db.execute(delete(LedgerHead).where(LedgerHead.chain_id == "acme"))
-    db.execute(delete(DecisionLedgerEntry).where(DecisionLedgerEntry.event_type == "chain"))
+    db.execute(delete(DecisionLedgerEntry).where(DecisionLedgerEntry.event_type == "ledger.chain"))
     db.execute(update(LedgerHead).values(last_seq=1, last_hash=_hash_of(db, "", 1)))
     db.commit()
     _append(db, "acme", i=99)  # recreated: new salt, new genesis hash
@@ -241,7 +241,7 @@ def test_rows_moved_from_another_chain_are_detected_when_the_record_is_forged_to
     moved = db.get(DecisionLedgerEntry, ("globex", 1)).entry_hash
     db.execute(
         update(DecisionLedgerEntry)
-        .where(DecisionLedgerEntry.event_type == "chain")
+        .where(DecisionLedgerEntry.event_type == "ledger.chain")
         .values(payload={"chain_id": "globex", "genesis_hash": moved})
     )
     db.commit()

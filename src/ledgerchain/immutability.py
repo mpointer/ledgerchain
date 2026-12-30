@@ -31,7 +31,7 @@ PG_INSTALL_SQL = [
         IF NEW.payload = 'null'::jsonb AND OLD.payload <> 'null'::jsonb
            AND NEW.payload_salt IS NULL
            -- ledgerchain's own entries are read by the verifier
-           AND OLD.event_type NOT IN ('genesis', 'checkpoint', 'redaction', 'chain')
+           AND OLD.event_type NOT IN ('genesis', 'checkpoint', 'redaction', 'ledger.chain')
            AND (NEW.chain_id, NEW.seq, NEW.hash_version, NEW.tenant_id, NEW.ts, NEW.event_type,
                 NEW.actor, NEW.subject_uri, NEW.payload_sha256, NEW.prev_hash, NEW.entry_hash)
                IS NOT DISTINCT FROM
@@ -103,7 +103,7 @@ SQLITE_INSTALL_SQL = [
       -- erased, every hashed column unchanged.
       NEW.payload = 'null' AND OLD.payload <> 'null' AND NEW.payload_salt IS NULL
       -- ledgerchain's own entries are read by the verifier
-      AND OLD.event_type NOT IN ('genesis', 'checkpoint', 'redaction', 'chain')
+      AND OLD.event_type NOT IN ('genesis', 'checkpoint', 'redaction', 'ledger.chain')
       AND NEW.chain_id IS OLD.chain_id
       AND NEW.seq IS OLD.seq AND NEW.hash_version IS OLD.hash_version
       AND NEW.tenant_id IS OLD.tenant_id AND NEW.ts IS OLD.ts

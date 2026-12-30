@@ -5,6 +5,116 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
+Named chains, and checkpoints that cannot fork. **This release changes the
+schema.** Read Upgrading before you install it.
+
+### Upgrading
+
+The library and the schema must change together: 0.5 does not run on the
+0.4 schema, and 0.4 does not run on the 0.5 schema.
+
+1. Stop everything that writes to the ledger and take a backup.
+2. Install 0.5.0.
+3. Run `ledgerchain upgrade-db --database-url ...`, or call
+   `upgrade_schema(op.get_bind())` from an Alembic migration. Autogenerate
+   does not produce the primary-key changes. The upgrade is idempotent and
+   prints the steps it took. It:
+   - adds `chain_id` (`VARCHAR(255) NOT NULL DEFAULT ''`) to
+     `decision_ledger`, `ledger_head` and `ledger_checkpoint`; existing rows
+     become the shared chain, `''`;
+   - changes the primary key of `decision_ledger` from `(seq)` to
+     `(chain_id, seq)`, and of `ledger_head` from the boolean `id` to
+     `chain_id`, dropping `id` and its CHECK constraint;
+   - adds unique indexes on `ledger_checkpoint (chain_id, from_seq)` and
+     `(chain_id, to_seq)`;
+   - reinstalls the immutability triggers if they were installed.
+
+   On PostgreSQL the key change rebuilds the primary-key index under an
+   exclusive lock on `decision_ledger`; allow time for a large ledger. On
+   SQLite the two tables are rebuilt in one transaction, and a failure
+   leaves the schema as it was.
+4. Run `ledgerchain verify`. No hashed column changes, so the chain, its
+   checkpoints, its anchors and an existing `--state-file` verify as
+   before, and anchor keys for the shared chain are unchanged.
+
+The upgrade refuses to start, and changes nothing, if two checkpoint rows
+share a `from_seq` or a `to_seq`. That ledger already has a forked
+checkpoint chain, which 0.4's `verify` also reports. Check first with:
+
+```sql
+SELECT from_seq, count(*) FROM ledger_checkpoint GROUP BY from_seq HAVING count(*) > 1;
+SELECT to_seq, count(*) FROM ledger_checkpoint GROUP BY to_seq HAVING count(*) > 1;
+```
+
+Code changes you may need:
+
+- `session.get(DecisionLedgerEntry, seq)` no longer works: the key is
+  `(chain_id, seq)`. Use `session.get(DecisionLedgerEntry, ("", seq))` for
+  the shared chain. Queries that filter on `seq` alone should filter on
+  `chain_id` too once you use named chains.
+- `LedgerHead.id` is gone. `LedgerHead` has one row per chain, keyed by
+  `chain_id`.
+- `"ledger.chain"` is now a reserved `event_type`, and
+  `LedgerWriter.append` refuses it. Entries of yours that already use it
+  stay valid, unless one was redacted.
+- `build_checkpoint(commit=True)` that loses a race to another checkpoint
+  job now rolls the session back and returns `skipped_reason`. It used to
+  record a second checkpoint for the same range.
+- `VerifyResult.to_dict()`, `LedgerCheckpoint.to_dict()`,
+  `DecisionLedgerEntry.to_dict()` and the CLI output have a new `chain_id`
+  key. `verify` on the shared chain also prints `other_chains`.
+
+### Added
+
+- Named chains. `LedgerWriter.append(..., chain_id="acme")` puts the entry
+  on a chain of its own, with its own `seq`, head lock, checkpoints and
+  anchors, so one tenant's appends no longer wait for another's. The
+  default, `chain_id=""`, is the shared chain and behaves as before.
+  `redact`, `build_checkpoint`, `verify_chain` and `verify_anchors` take
+  `chain_id`. See "Chains" in the README for what a named chain gives up:
+  entries on different chains have no provable order between them.
+- A registry of chains. The first append to a new chain writes a
+  `ledger.chain` entry to the shared chain with the new chain's name and genesis hash.
+  `verify_ledger(session)` verifies every chain and fails if a recorded
+  chain is missing or starts with a different genesis, or if a chain
+  exists that was never recorded. `registered_chains(session)` lists them.
+  `verify_chain(chain_id=...)` fails for a name that is not recorded, so a
+  mistyped chain never passes.
+- CLI: `--chain-id` on `verify` and `checkpoint`; `verify --all-chains`
+  and `checkpoint --all-chains`; `upgrade-db`. A `--state-file` belongs to
+  one chain and is refused for another. `verify --all-chains
+  --check-anchors` also fails if the bucket holds anchors for a chain the
+  database does not have.
+- `upgrade_schema(connection_or_engine)` brings a 0.3 or 0.4 schema up to
+  date.
+- `CheckpointConflictError`, raised by `build_checkpoint(commit=False)`
+  when another job checkpointed the same range first.
+
+### Changed
+
+- Anchors of a named chain are written under
+  `<prefix>chains/<percent-encoded chain_id>/` and their payload carries
+  `chain_id`. The shared chain's keys and payloads are unchanged.
+- The immutability triggers also freeze `chain_id`, and no longer allow a
+  redaction of a `genesis`, `ledger.chain`, `checkpoint` or `redaction` entry.
+  `LedgerWriter.redact` already refused those. `verify_chain` now fails on
+  such an entry whose payload was removed, even if a `redaction` entry
+  claims it.
+- `verify_chain` fails when a chain has entries but no `ledger_head` row.
+- The CLI exits with a message naming `upgrade-db` when it meets the
+  schema of an earlier release.
+
+### Fixed
+
+- Concurrent checkpoint jobs on SQLite could each record a checkpoint over
+  the same range, forking the checkpoint chain. `verify` reported it but
+  nothing prevented it. The unique indexes now make the second job fail
+  cleanly: no row, no checkpoint entry, and the CLI prints
+  `skipped_reason` and exits 0. PostgreSQL was not affected; its head-row
+  lock already made the second job wait.
+
 ## [0.4.0] - 2026-12-29
 
 Incremental verification. No schema change. Read Upgrading if you run
