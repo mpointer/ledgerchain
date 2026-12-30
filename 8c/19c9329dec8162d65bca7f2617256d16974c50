@@ -1,0 +1,37 @@
+src/ledgerchain/models.py
+  s_b289113a3aa767::t_80df048eb8d0b6 124-131
+tests/test_postgres.py
+  s_b289113a3aa767::t_6476c15374244c 285-295
+src/ledgerchain/verify.py
+  s_b289113a3aa767::t_80df048eb8d0b6 26,98,144-145,581,583-584,591-593,595-597,600-605,640-642
+tests/test_upgrade.py
+  s_b289113a3aa767::t_6476c15374244c 94,315-318,320-323
+  s_b289113a3aa767::t_51e69577571ec6 319
+src/ledgerchain/cli.py
+  s_b289113a3aa767::t_80df048eb8d0b6 21,34,258-260,302-305
+tests/test_chains.py
+  s_b289113a3aa767::t_51e69577571ec6 245-248
+  s_b289113a3aa767::t_6476c15374244c 646-680
+src/ledgerchain/immutability.py
+  s_b289113a3aa767::t_51e69577571ec6 299-300,377,385-386
+  s_b289113a3aa767::t_80df048eb8d0b6 222,241-242,284-289,295,297,398-402,415-417
+  s_b289113a3aa767::t_17c6e42aa58c25 298
+CHANGELOG.md
+  s_b289113a3aa767::t_b5204bc8e32a37 30-31,37-38,90-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8c19c9329dec8162d65bca7f2617256d16974c50",
+  "prompts": {},
+  "sessions": {
+    "s_b289113a3aa767": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "65c5d539-e515-4358-9c1b-80e9096d5405",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "Mike Pointer <mpointer@gmail.com>"
+    }
+  }
+}
