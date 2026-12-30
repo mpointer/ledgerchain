@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
 Named chains, and checkpoints that cannot fork. **This release changes the
 schema.** Read Upgrading before you install it.
 
